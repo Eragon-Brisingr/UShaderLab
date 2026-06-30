@@ -31,7 +31,7 @@ public:
 	UPackage* GetPackage();
 
 	/** Deterministic, UObject-safe object name for a shader name like "ShaderLab/RustyMetal". */
-	static FString MakeObjectName(const FString& ShaderName);
+	static FName MakeObjectName(const FString& ShaderName);
 
 	/** Full object path, e.g. "/Script/UShaderLab.ShaderLab_RustyMetal". */
 	static FString MakeObjectPath(const FString& ShaderName);
@@ -48,10 +48,10 @@ public:
 	FOnShaderLabBuildMaterial& OnBuildMaterial() { return BuildMaterialDelegate; }
 
 	/** Models registered so far, keyed by object name (used by the instance factory picker and the example/validation commandlets). */
-	const TMap<FString, FShaderLabModel>& GetRegisteredModels() const { return RegisteredModels; }
+	const TMap<FName, FShaderLabModel>& GetRegisteredModels() const { return RegisteredModels; }
 
 private:
 	UPackage* Package = nullptr;
 	FOnShaderLabBuildMaterial BuildMaterialDelegate;
-	TMap<FString, FShaderLabModel> RegisteredModels;
+	TMap<FName, FShaderLabModel> RegisteredModels;
 };
