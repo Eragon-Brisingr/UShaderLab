@@ -27,6 +27,7 @@ public class UShaderLabEditor : ModuleRules
 			"MaterialEditor",
 			"Slate",
 			"SlateCore",
+			"InputCore",
 			"Projects",
 			"DirectoryWatcher",
 			"ContentBrowserData",
