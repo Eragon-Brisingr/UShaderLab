@@ -1,0 +1,34 @@
+// Copyright FlecsProj. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Subsystems/EngineSubsystem.h"
+#include "ShaderLabSubsystem.generated.h"
+
+class UMaterial;
+
+/**
+ * Discovers `.usl` files at startup and registers an in-memory base material for each.
+ * Runs the scan on post-engine-init so the material system is ready. Also drives hot-reload
+ * rebuilds of a single file in the editor.
+ */
+UCLASS()
+class USHADERLAB_API UShaderLabSubsystem : public UEngineSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+
+	/** Scan every search root and (re)register all discovered shaders. */
+	void DiscoverAndRegisterAll();
+
+	/** Parse a single `.usl` file and (re)register its material. Returns null on parse error. */
+	UMaterial* RebuildFromFile(const FString& FilePath);
+
+private:
+	bool bScanned = false;
+	FDelegateHandle PostEngineInitHandle;
+};

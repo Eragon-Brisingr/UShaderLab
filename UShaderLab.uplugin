@@ -1,0 +1,28 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "UShaderLab",
+	"Description": "Unity-ShaderLab-like text DSL that builds in-memory Substrate materials.",
+	"Category": "Rendering",
+	"CreatedBy": "FlecsProj",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "UShaderLab",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "UShaderLabEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}
