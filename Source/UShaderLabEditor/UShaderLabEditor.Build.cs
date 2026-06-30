@@ -22,6 +22,7 @@ public class UShaderLabEditor : ModuleRules
 			"UShaderLab",
 			"RenderCore",
 			"RHI",
+			"Json",
 			"UnrealEd",
 			"AssetTools",
 			"MaterialEditor",

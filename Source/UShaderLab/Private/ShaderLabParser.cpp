@@ -5,6 +5,15 @@
 #include "Misc/Paths.h"
 #include "ShaderLabModel.h"
 
+// A `.usl` is plain HLSL annotated with UFUNCTION/UPROPERTY-style `SL_*` macros (defined in
+// /Plugin/ShaderLab/ShaderLabDSL.ush as empty expansions). This parser scans the top-level
+// constructs — `#include`s, `SL_SETTINGS`, `SL_PROPERTY` + a following HLSL declaration, the
+// `SL_SURFACE/POSTPROCESS/UI/VERTEX/SLAB/VALUE` markers + their functions, and the standalone
+// `SL_FRONTMATERIAL/OPACITY/OPACITY_MASK` — and rebuilds the same FShaderLabModel the old DSL did.
+// Everything not annotated (the authoring-shim `#include`, the macros, the property globals' editor
+// presence) never reaches the shader compiler: the graph builder only consumes entry-function bodies
+// and rewrites UE:: calls into expression-node inputs.
+
 namespace ShaderLabParser_Private
 {
 	/** Character scanner with line/column tracking and comment-aware trivia skipping. */
@@ -254,60 +263,36 @@ namespace ShaderLabParser_Private
 			Error(FString::Printf(TEXT("Unterminated block opened with '%c'"), Open), OpenLine, OpenCol);
 			return false;
 		}
-	};
 
-	/**
-	 * Remove `//` line and block comments, preserving quoted strings. Used on the structured blocks
-	 * (Settings/Usage/Properties) before splitting them into statements — HLSL bodies keep their
-	 * comments verbatim and must NOT pass through here.
-	 */
-	static FString StripComments(const FString& In)
-	{
-		FString Out;
-		Out.Reserve(In.Len());
-		const int32 N = In.Len();
-		int32 i = 0;
-		while (i < N)
+		/** Consume the remainder of the current physical line (used to skip non-DSL preprocessor lines). */
+		void SkipToEndOfLine()
 		{
-			const TCHAR C = In[i];
-			if (C == TEXT('"') || C == TEXT('\''))
+			while (!IsEnd() && Peek() != TEXT('\n'))
 			{
-				const TCHAR Quote = C;
-				Out.AppendChar(C);
-				++i;
-				while (i < N)
-				{
-					if (In[i] == TEXT('\\') && i + 1 < N)
-					{
-						Out.AppendChar(In[i]);
-						Out.AppendChar(In[i + 1]);
-						i += 2;
-						continue;
-					}
-					Out.AppendChar(In[i]);
-					const bool bClose = (In[i] == Quote);
-					++i;
-					if (bClose) { break; }
-				}
-				continue;
+				Advance();
 			}
-			if (C == TEXT('/') && i + 1 < N && In[i + 1] == TEXT('/'))
-			{
-				while (i < N && In[i] != TEXT('\n')) { ++i; }
-				continue;
-			}
-			if (C == TEXT('/') && i + 1 < N && In[i + 1] == TEXT('*'))
-			{
-				i += 2;
-				while (i + 1 < N && !(In[i] == TEXT('*') && In[i + 1] == TEXT('/'))) { ++i; }
-				i += 2;
-				continue;
-			}
-			Out.AppendChar(C);
-			++i;
 		}
-		return Out;
-	}
+
+		/** Read verbatim up to a top-level ';' (respecting parens); does not consume the ';'. */
+		bool ReadUntilSemicolon(FString& Out)
+		{
+			FString T;
+			int32 Paren = 0;
+			while (!IsEnd())
+			{
+				const TCHAR C = Peek();
+				if (C == TEXT(';') && Paren == 0)
+				{
+					break;
+				}
+				if (C == TEXT('(')) { ++Paren; }
+				else if (C == TEXT(')')) { --Paren; }
+				T.AppendChar(Advance());
+			}
+			Out = T.TrimStartAndEnd();
+			return !IsEnd();
+		}
+	};
 
 	/** Split `Inner` on top-level occurrences of `Delim`, respecting (), [] and quotes. */
 	static TArray<FString> SplitTopLevel(const FString& Inner, TCHAR Delim)
@@ -364,17 +349,6 @@ namespace ShaderLabParser_Private
 		return Parts;
 	}
 
-	static bool ParsePropertyType(const FString& Token, EShaderLabPropertyType& Out)
-	{
-		if (Token == TEXT("Scalar")) { Out = EShaderLabPropertyType::Scalar; return true; }
-		if (Token == TEXT("Color")) { Out = EShaderLabPropertyType::Color; return true; }
-		if (Token == TEXT("Vector")) { Out = EShaderLabPropertyType::Vector; return true; }
-		if (Token == TEXT("Texture2D")) { Out = EShaderLabPropertyType::Texture2D; return true; }
-		if (Token == TEXT("TextureCube")) { Out = EShaderLabPropertyType::TextureCube; return true; }
-		if (Token == TEXT("StaticBool")) { Out = EShaderLabPropertyType::StaticBool; return true; }
-		return false;
-	}
-
 	static bool ParseDomain(const FString& Token, EShaderLabDomain& Out)
 	{
 		if (Token == TEXT("Surface")) { Out = EShaderLabDomain::Surface; return true; }
@@ -396,30 +370,43 @@ namespace ShaderLabParser_Private
 
 	static bool ParseBool(const FString& Token, bool& Out)
 	{
-		if (Token == TEXT("true")) { Out = true; return true; }
-		if (Token == TEXT("false")) { Out = false; return true; }
+		if (Token == TEXT("true") || Token == TEXT("1")) { Out = true; return true; }
+		if (Token == TEXT("false") || Token == TEXT("0")) { Out = false; return true; }
 		return false;
 	}
 
-	/** Parse a parenthesized float list "(r, g, b[, a])" into a color (alpha defaults to 1). */
-	static bool ParseColorLiteral(const FString& InRaw, FLinearColor& Out)
+	/** Map an HLSL declaration type token to a DSL property type. */
+	static bool InferPropertyType(const FString& HlslType, EShaderLabPropertyType& Out)
+	{
+		if (HlslType == TEXT("float")) { Out = EShaderLabPropertyType::Scalar; return true; }
+		if (HlslType == TEXT("float3")) { Out = EShaderLabPropertyType::Color; return true; }
+		if (HlslType == TEXT("float4")) { Out = EShaderLabPropertyType::Vector; return true; }
+		if (HlslType == TEXT("Texture2D")) { Out = EShaderLabPropertyType::Texture2D; return true; }
+		if (HlslType == TEXT("TextureCube")) { Out = EShaderLabPropertyType::TextureCube; return true; }
+		return false;
+	}
+
+	/** Parse a `floatN(a, b, c[, d])` initializer (or a bare parenthesized list) into a color. */
+	static bool ParseVectorInitializer(const FString& InRaw, FLinearColor& Out)
 	{
 		FString Raw = InRaw.TrimStartAndEnd();
-		if (!Raw.StartsWith(TEXT("(")) || !Raw.EndsWith(TEXT(")")))
+		const int32 Open = Raw.Find(TEXT("("));
+		const int32 Close = Raw.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+		if (Open == INDEX_NONE || Close == INDEX_NONE || Close <= Open)
 		{
 			return false;
 		}
-		Raw = Raw.Mid(1, Raw.Len() - 2);
-		const TArray<FString> Comps = SplitTopLevel(Raw, TEXT(','));
-		if (Comps.Num() < 3 || Comps.Num() > 4)
+		const FString ListInner = Raw.Mid(Open + 1, Close - Open - 1);
+		const TArray<FString> Comps = SplitTopLevel(ListInner, TEXT(','));
+		if (Comps.Num() < 1 || Comps.Num() > 4)
 		{
 			return false;
 		}
 		Out = FLinearColor(
-			FCString::Atof(*Comps[0]),
-			FCString::Atof(*Comps[1]),
-			FCString::Atof(*Comps[2]),
-			Comps.Num() == 4 ? FCString::Atof(*Comps[3]) : 1.0f);
+			Comps.Num() > 0 ? FCString::Atof(*Comps[0]) : 0.0f,
+			Comps.Num() > 1 ? FCString::Atof(*Comps[1]) : 0.0f,
+			Comps.Num() > 2 ? FCString::Atof(*Comps[2]) : 0.0f,
+			Comps.Num() > 3 ? FCString::Atof(*Comps[3]) : 1.0f);
 		return true;
 	}
 
@@ -456,22 +443,55 @@ namespace ShaderLabParser_Private
 		}
 		return true;
 	}
+
+	/** True if `IncludePath` names a ShaderLab authoring-shim header (excluded from the compiled includes). */
+	static bool IsAuthoringShimInclude(const FString& IncludePath)
+	{
+		const FString Leaf = FPaths::GetCleanFilename(IncludePath);
+		return Leaf == TEXT("ShaderLab.ush")
+			|| Leaf == TEXT("ShaderLabDSL.ush")
+			|| Leaf == TEXT("ShaderLabCommon.ush");
+	}
 }
 
 using namespace ShaderLabParser_Private;
 
 namespace
 {
+	/** Read `<retType> <name> ( <sig> ) { <body> }` after a marker macro. Returns false on error. */
+	bool ParseAnnotatedFunction(FScanner& S, FString& OutName, FString& OutSigInner, FString& OutBody, int32& OutBodyLine)
+	{
+		FString RetType;
+		if (!S.ReadIdentifier(RetType))
+		{
+			S.Error(TEXT("Expected a function declaration after the ShaderLab marker"));
+			return false;
+		}
+		if (!S.ReadIdentifier(OutName))
+		{
+			S.Error(TEXT("Expected a function name"));
+			return false;
+		}
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), OutSigInner))
+		{
+			return false;
+		}
+		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), OutBody, &OutBodyLine))
+		{
+			return false;
+		}
+		return true;
+	}
+
 	void ParseSettings(FScanner& S, FShaderLabModel& Model)
 	{
 		FShaderLabSettings& Out = Model.Settings;
 		FString Inner;
-		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Inner))
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
 		{
 			return;
 		}
-		// Settings are simple `Key = Value;` pairs; tolerate trailing items.
-		for (const FString& StmtRaw : SplitTopLevel(StripComments(Inner), TEXT(';')))
+		for (const FString& StmtRaw : SplitTopLevel(Inner, TEXT(',')))
 		{
 			const FString Stmt = StmtRaw.TrimStartAndEnd();
 			if (Stmt.IsEmpty())
@@ -520,220 +540,271 @@ namespace
 		}
 	}
 
-	void ParseOnePropertyDecl(FScanner& S, const FString& Stmt, FShaderLabModel& Model)
+	/** Apply one `Key = Value` SL_PROPERTY specifier. */
+	void ApplyPropertySpecifier(FScanner& S, const FString& ArgRaw, FShaderLabProperty& Prop)
 	{
-		// Form: Type Name ( "Disp", "Group" [, Range(a,b)] ) = default
-		FString TypeName;
-		int32 Cursor = 0;
-		const FString Trimmed = Stmt.TrimStartAndEnd();
-
-		// Read type token.
-		while (Cursor < Trimmed.Len() && !FChar::IsWhitespace(Trimmed[Cursor]))
+		const FString Arg = ArgRaw.TrimStartAndEnd();
+		if (Arg.IsEmpty())
 		{
-			++Cursor;
-		}
-		TypeName = Trimmed.Left(Cursor).TrimStartAndEnd();
-
-		EShaderLabPropertyType Type;
-		if (!ParsePropertyType(TypeName, Type))
-		{
-			S.Error(FString::Printf(TEXT("Unknown property type '%s'"), *TypeName));
 			return;
 		}
-
-		// Read name token up to '('.
-		const int32 ParenOpen = Trimmed.Find(TEXT("("), ESearchCase::CaseSensitive, ESearchDir::FromStart, Cursor);
-		if (ParenOpen == INDEX_NONE)
+		FString Key, Value;
+		if (!Arg.Split(TEXT("="), &Key, &Value))
 		{
-			S.Error(FString::Printf(TEXT("Property '%s' missing '(' metadata block"), *TypeName));
+			S.Error(FString::Printf(TEXT("Property '%s' has malformed specifier '%s' (expected Key = Value)"),
+				*Prop.Name.ToString(), *Arg));
 			return;
 		}
-		const FString NameToken = Trimmed.Mid(Cursor, ParenOpen - Cursor).TrimStartAndEnd();
-		if (NameToken.IsEmpty())
-		{
-			S.Error(TEXT("Property is missing a name"));
-			return;
-		}
+		Key = Key.TrimStartAndEnd();
+		Value = Value.TrimStartAndEnd();
 
-		// Find matching ')' for the metadata block (no nested parens except Range(...)).
-		int32 Depth = 0;
-		int32 ParenClose = INDEX_NONE;
-		for (int32 i = ParenOpen; i < Trimmed.Len(); ++i)
+		if (Key == TEXT("DisplayName"))
 		{
-			if (Trimmed[i] == TEXT('(')) { ++Depth; }
-			else if (Trimmed[i] == TEXT(')')) { --Depth; if (Depth == 0) { ParenClose = i; break; } }
+			Prop.DisplayName = Value.TrimQuotes();
 		}
-		if (ParenClose == INDEX_NONE)
+		else if (Key == TEXT("Group"))
 		{
-			S.Error(FString::Printf(TEXT("Property '%s' has an unterminated '(' block"), *NameToken));
+			Prop.Group = Value.TrimQuotes();
+		}
+		else if (Key == TEXT("SortPriority"))
+		{
+			Prop.SortPriority = FCString::Atoi(*Value);
+		}
+		else if (Key == TEXT("DefaultTexture"))
+		{
+			Prop.TextureDefault = Value.TrimQuotes();
+		}
+		else if (Key == TEXT("Range"))
+		{
+			const TArray<FString> Comps = SplitTopLevel(
+				Value.Replace(TEXT("("), TEXT("")).Replace(TEXT(")"), TEXT("")), TEXT(','));
+			if (Comps.Num() != 2)
+			{
+				S.Error(FString::Printf(TEXT("Property '%s' Range expects (min,max)"), *Prop.Name.ToString()));
+				return;
+			}
+			Prop.bHasRange = true;
+			Prop.RangeMin = FCString::Atof(*Comps[0]);
+			Prop.RangeMax = FCString::Atof(*Comps[1]);
+		}
+		else
+		{
+			S.Error(FString::Printf(TEXT("Property '%s' has unknown specifier '%s'"), *Prop.Name.ToString(), *Key));
+		}
+	}
+
+	void ParseProperty(FScanner& S, FShaderLabModel& Model)
+	{
+		// SL_PROPERTY( <specifiers> )
+		FString SpecInner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SpecInner))
+		{
 			return;
 		}
 
 		FShaderLabProperty Prop;
-		Prop.Name = FName(*NameToken);
-		Prop.Type = Type;
+		Prop.SortPriority = Model.Properties.Num();
 
-		const FString MetaInner = Trimmed.Mid(ParenOpen + 1, ParenClose - ParenOpen - 1);
-		const TArray<FString> MetaArgs = SplitTopLevel(MetaInner, TEXT(','));
-		int32 StringArgIndex = 0;
-		for (const FString& ArgRaw : MetaArgs)
+		// The HLSL declaration following the macro determines name + type + default.
+		S.SkipTrivia();
+		if (S.Peek() == TEXT('#'))
 		{
-			const FString Arg = ArgRaw.TrimStartAndEnd();
-			if (Arg.IsEmpty())
+			// `#define NAME VALUE` => StaticBool.
+			S.Advance(); // '#'
+			FString Directive;
+			if (!S.ReadIdentifier(Directive) || Directive != TEXT("define"))
 			{
-				continue;
+				S.Error(TEXT("SL_PROPERTY on a preprocessor line expects `#define Name 0|1`"));
+				return;
 			}
-			if (Arg.StartsWith(TEXT("\"")))
+			FString Name;
+			if (!S.ReadIdentifier(Name))
 			{
-				const FString Unquoted = Arg.TrimQuotes();
-				if (StringArgIndex == 0) { Prop.DisplayName = Unquoted; }
-				else if (StringArgIndex == 1) { Prop.Group = Unquoted; }
-				++StringArgIndex;
+				S.Error(TEXT("StaticBool `#define` is missing a name"));
+				return;
 			}
-			else if (Arg.StartsWith(TEXT("Range")))
+			// Remainder of the line is the value (1/0/true/false).
+			FString ValueLine;
+			while (!S.IsEnd() && S.Peek() != TEXT('\n'))
 			{
-				FString RangeInner;
-				const int32 RO = Arg.Find(TEXT("("));
-				const int32 RC = Arg.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromEnd);
-				if (RO == INDEX_NONE || RC == INDEX_NONE || RC <= RO)
+				ValueLine.AppendChar(S.Advance());
+			}
+			ValueLine = ValueLine.TrimStartAndEnd();
+			Prop.Name = FName(*Name);
+			Prop.Type = EShaderLabPropertyType::StaticBool;
+			if (!ParseBool(ValueLine, Prop.bStaticBoolDefault))
+			{
+				S.Error(FString::Printf(TEXT("StaticBool '%s' default must be 0/1 or true/false"), *Name));
+				return;
+			}
+		}
+		else
+		{
+			FString TypeTok;
+			if (!S.ReadIdentifier(TypeTok))
+			{
+				S.Error(TEXT("SL_PROPERTY must be followed by an HLSL declaration"));
+				return;
+			}
+			if (!InferPropertyType(TypeTok, Prop.Type))
+			{
+				S.Error(FString::Printf(TEXT("Unsupported property type '%s' (use float/float3/float4/Texture2D/TextureCube or `#define` for StaticBool)"), *TypeTok));
+				return;
+			}
+			FString Name;
+			if (!S.ReadIdentifier(Name))
+			{
+				S.Error(FString::Printf(TEXT("Property of type '%s' is missing a name"), *TypeTok));
+				return;
+			}
+			Prop.Name = FName(*Name);
+
+			const bool bIsTexture = (Prop.Type == EShaderLabPropertyType::Texture2D || Prop.Type == EShaderLabPropertyType::TextureCube);
+			if (bIsTexture)
+			{
+				// `Texture2D Name;` (no initializer) optionally followed by `SamplerState NameSampler;`.
+				if (!S.Expect(TEXT(';'), TEXT("after a texture property")))
 				{
-					S.Error(FString::Printf(TEXT("Property '%s' has malformed Range(...)"), *NameToken));
 					return;
 				}
-				RangeInner = Arg.Mid(RO + 1, RC - RO - 1);
-				const TArray<FString> RangeComps = SplitTopLevel(RangeInner, TEXT(','));
-				if (RangeComps.Num() != 2)
+				S.SkipTrivia();
+				const TCHAR* Save = S.Ptr;
+				const int32 SaveLine = S.Line, SaveCol = S.Column;
+				FString Maybe;
+				if (S.ReadIdentifier(Maybe) && Maybe == TEXT("SamplerState"))
 				{
-					S.Error(FString::Printf(TEXT("Property '%s' Range expects (min,max)"), *NameToken));
-					return;
+					FString SamplerName;
+					S.ReadIdentifier(SamplerName);
+					S.Expect(TEXT(';'), TEXT("after a SamplerState declaration"));
 				}
-				Prop.bHasRange = true;
-				Prop.RangeMin = FCString::Atof(*RangeComps[0]);
-				Prop.RangeMax = FCString::Atof(*RangeComps[1]);
+				else
+				{
+					// Not a sampler — rewind so the main loop sees this construct.
+					S.Ptr = Save; S.Line = SaveLine; S.Column = SaveCol;
+				}
 			}
 			else
 			{
-				S.Error(FString::Printf(TEXT("Property '%s' has unknown metadata '%s'"), *NameToken, *Arg));
-				return;
+				// Scalar/Color/Vector: read the `= <initializer>;` for the default value.
+				if (S.Match(TEXT('=')))
+				{
+					FString Init;
+					S.ReadUntilSemicolon(Init);
+					switch (Prop.Type)
+					{
+					case EShaderLabPropertyType::Scalar:
+						Prop.ScalarDefault = FCString::Atof(*Init);
+						break;
+					case EShaderLabPropertyType::Color:
+					case EShaderLabPropertyType::Vector:
+						if (!ParseVectorInitializer(Init, Prop.VectorDefault))
+						{
+							S.Error(FString::Printf(TEXT("Property '%s' default must be floatN(...)"), *Name));
+							return;
+						}
+						break;
+					default:
+						break;
+					}
+				}
+				if (!S.Expect(TEXT(';'), TEXT("after a property declaration")))
+				{
+					return;
+				}
 			}
-		}
-		if (Prop.DisplayName.IsEmpty())
-		{
-			Prop.DisplayName = NameToken;
 		}
 
-		// Default value after '='.
-		const FString AfterParen = Trimmed.Mid(ParenClose + 1).TrimStartAndEnd();
-		if (!AfterParen.StartsWith(TEXT("=")))
+		// Specifiers (override SortPriority/DisplayName/etc.).
+		for (const FString& Arg : SplitTopLevel(SpecInner, TEXT(',')))
 		{
-			S.Error(FString::Printf(TEXT("Property '%s' is missing '= default'"), *NameToken));
-			return;
-		}
-		const FString DefaultRaw = AfterParen.Mid(1).TrimStartAndEnd();
-
-		switch (Type)
-		{
-		case EShaderLabPropertyType::Scalar:
-			Prop.ScalarDefault = FCString::Atof(*DefaultRaw);
-			break;
-		case EShaderLabPropertyType::Color:
-		case EShaderLabPropertyType::Vector:
-			if (!ParseColorLiteral(DefaultRaw, Prop.VectorDefault))
-			{
-				S.Error(FString::Printf(TEXT("Property '%s' default must be (r,g,b[,a])"), *NameToken));
-				return;
-			}
-			break;
-		case EShaderLabPropertyType::Texture2D:
-		case EShaderLabPropertyType::TextureCube:
-			if (!DefaultRaw.StartsWith(TEXT("\"")))
-			{
-				S.Error(FString::Printf(TEXT("Property '%s' default must be a quoted texture token"), *NameToken));
-				return;
-			}
-			Prop.TextureDefault = DefaultRaw.TrimQuotes();
-			break;
-		case EShaderLabPropertyType::StaticBool:
-			if (!ParseBool(DefaultRaw, Prop.bStaticBoolDefault))
-			{
-				S.Error(FString::Printf(TEXT("Property '%s' default must be true/false"), *NameToken));
-				return;
-			}
-			break;
-		}
-
-		Prop.SortPriority = Model.Properties.Num();
-		if (Model.FindProperty(Prop.Name) != nullptr)
-		{
-			S.Error(FString::Printf(TEXT("Duplicate property name '%s'"), *NameToken));
-			return;
-		}
-		Model.Properties.Add(MoveTemp(Prop));
-	}
-
-	void ParseProperties(FScanner& S, FShaderLabModel& Model)
-	{
-		FString Inner;
-		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Inner))
-		{
-			return;
-		}
-		for (const FString& StmtRaw : SplitTopLevel(StripComments(Inner), TEXT(';')))
-		{
-			const FString Stmt = StmtRaw.TrimStartAndEnd();
-			if (Stmt.IsEmpty())
-			{
-				continue;
-			}
-			ParseOnePropertyDecl(S, Stmt, Model);
+			ApplyPropertySpecifier(S, Arg, Prop);
 			if (S.bFailed)
 			{
 				return;
 			}
 		}
-	}
-
-	void ParseIncludes(FScanner& S, FShaderLabModel& Model)
-	{
-		FString Inner;
-		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Inner))
+		if (Prop.DisplayName.IsEmpty())
 		{
+			Prop.DisplayName = Prop.Name.ToString();
+		}
+		if (Model.FindProperty(Prop.Name) != nullptr)
+		{
+			S.Error(FString::Printf(TEXT("Duplicate property name '%s'"), *Prop.Name.ToString()));
 			return;
 		}
-		// Accept whitespace/comma/semicolon separated quoted strings.
-		FScanner Sub(Inner, S.Errors);
-		while (true)
+		Model.Properties.Add(MoveTemp(Prop));
+	}
+
+	void ParseInclude(FScanner& S, FShaderLabModel& Model)
+	{
+		// At a '#include' directive; '#' already consumed, 'include' identifier already read.
+		FString Path;
+		if (!S.ReadString(Path))
 		{
-			Sub.SkipTrivia();
-			if (Sub.IsEnd())
-			{
-				break;
-			}
-			if (Sub.Peek() == TEXT(',') || Sub.Peek() == TEXT(';'))
-			{
-				Sub.Advance();
-				continue;
-			}
-			FString Path;
-			if (!Sub.ReadString(Path))
-			{
-				S.Error(TEXT("Includes block expects quoted paths"));
-				return;
-			}
+			// Tolerate angle-bracket includes by skipping the line; ShaderLab uses quoted virtual paths.
+			S.SkipToEndOfLine();
+			return;
+		}
+		if (!IsAuthoringShimInclude(Path))
+		{
 			Model.Includes.Add(Path);
 		}
 	}
 
-	void ParseSlab(FScanner& S, FShaderLabModel& Model)
+	void ParseEntry(FScanner& S, FShaderLabModel& Model, const FString& Marker)
 	{
-		FString Name;
-		if (!S.ReadIdentifier(Name))
+		// Marker macro takes no args: SL_SURFACE()/SL_POSTPROCESS()/SL_UI()/SL_VERTEX().
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored))
 		{
-			S.Error(TEXT("Slab must be followed by a name"));
 			return;
 		}
-		FString SigInner;
-		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SigInner))
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
+		{
+			return;
+		}
+		TArray<FShaderLabEntryParam> Params;
+		if (!ParseEntryParams(SigInner, Params))
+		{
+			S.Error(FString::Printf(TEXT("%s has a malformed parameter signature"), *Marker));
+			return;
+		}
+
+		if (Marker == TEXT("SL_VERTEX"))
+		{
+			Model.VertexParams = MoveTemp(Params);
+			Model.VertexBody = MoveTemp(Body);
+			Model.VertexBodyLine = BodyLine;
+			Model.bHasVertex = true;
+			return;
+		}
+
+		if (Model.bHasSurface)
+		{
+			S.Error(TEXT("A shader may declare only one pixel entry (SL_SURFACE/SL_POSTPROCESS/SL_UI)"));
+			return;
+		}
+		Model.SurfaceParams = MoveTemp(Params);
+		Model.SurfaceBody = MoveTemp(Body);
+		Model.SurfaceBodyLine = BodyLine;
+		Model.bHasSurface = true;
+		Model.SurfaceEntry = (Marker == TEXT("SL_POSTPROCESS")) ? EShaderLabEntry::PostProcess
+			: (Marker == TEXT("SL_UI")) ? EShaderLabEntry::UI
+			: EShaderLabEntry::Surface;
+	}
+
+	void ParseSlab(FScanner& S, FShaderLabModel& Model)
+	{
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored)) // SL_SLAB()
+		{
+			return;
+		}
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
 		{
 			return;
 		}
@@ -741,12 +812,6 @@ namespace
 		if (!ParseEntryParams(SigInner, Params) || Params.Num() < 1)
 		{
 			S.Error(FString::Printf(TEXT("Slab '%s' must take an (inout FShaderLabSurface) parameter"), *Name));
-			return;
-		}
-		FString Body;
-		int32 BodyLine = 0;
-		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Body, &BodyLine))
-		{
 			return;
 		}
 		FShaderLabSlab Slab;
@@ -759,20 +824,14 @@ namespace
 
 	void ParseValue(FScanner& S, FShaderLabModel& Model)
 	{
-		FString Name;
-		if (!S.ReadIdentifier(Name))
-		{
-			S.Error(TEXT("Value must be followed by a name"));
-			return;
-		}
-		FString SigInner;
-		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SigInner)) // signature is empty: Value Name() { ... }
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored)) // SL_VALUE()
 		{
 			return;
 		}
-		FString Body;
+		FString Name, SigInner, Body;
 		int32 BodyLine = 0;
-		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Body, &BodyLine))
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
 		{
 			return;
 		}
@@ -874,33 +933,35 @@ namespace
 
 	void ParseFrontMaterial(FScanner& S, FShaderLabModel& Model)
 	{
-		if (!S.Expect(TEXT('='), TEXT("after FrontMaterial")))
+		// SL_FRONTMATERIAL( <topology expression> )
+		FString Inner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
 		{
 			return;
 		}
-		Model.TopologyRoot = ParseTopoExpr(S, Model);
-		if (S.bFailed)
+		FScanner Sub(Inner, S.Errors);
+		Model.TopologyRoot = ParseTopoExpr(Sub, Model);
+		if (Sub.bFailed)
 		{
-			return;
+			S.bFailed = true;
 		}
-		S.Expect(TEXT(';'), TEXT("after FrontMaterial expression"));
 	}
 
-	/** Parse `Opacity = <ValueName>;` / `OpacityMask = <ValueName>;` (material-level outputs). */
+	/** SL_OPACITY(Name) / SL_OPACITY_MASK(Name): material-level outputs referencing a Value block. */
 	void ParseMaterialOutput(FScanner& S, FName& OutValueName, const TCHAR* What)
 	{
-		if (!S.Expect(TEXT('='), What))
+		FString Inner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
 		{
 			return;
 		}
-		FString Name;
-		if (!S.ReadIdentifier(Name))
+		const FString Name = Inner.TrimStartAndEnd();
+		if (Name.IsEmpty())
 		{
 			S.Error(FString::Printf(TEXT("%s expects a Value block name"), What));
 			return;
 		}
 		OutValueName = FName(*Name);
-		S.Expect(TEXT(';'), What);
 	}
 }
 
@@ -913,7 +974,7 @@ bool FShaderLabParser::Parse(
 	OutModel = FShaderLabModel();
 	OutModel.SourceFilePath = SourceName;
 	// Identity + display name come from the file name (e.g. "Basic.usl" -> "Basic"); the file IS the
-	// shader, so there is no top-level `shader "Name" { }` wrapper — sections are parsed flat to EOF.
+	// shader. Annotated-HLSL constructs are parsed flat to EOF in any order.
 	OutModel.ShaderName = FPaths::GetBaseFilename(SourceName);
 
 	FScanner S(Source, OutErrors);
@@ -923,94 +984,68 @@ bool FShaderLabParser::Parse(
 		S.SkipTrivia();
 		if (S.IsEnd())
 		{
-			break; // End of file: all sections parsed.
+			break; // End of file: all constructs parsed.
 		}
 
-		FString Section;
-		if (!S.ReadIdentifier(Section))
+		// Top-level preprocessor lines: `#include "..."` feeds Model.Includes; everything else
+		// (`#pragma`, stray `#define`, etc.) is non-DSL and skipped.
+		if (S.Peek() == TEXT('#'))
 		{
-			S.Error(FString::Printf(TEXT("Expected a section keyword, found '%c'"), S.Peek()));
-			return false;
-		}
-
-		if (Section == TEXT("Settings"))
-		{
-			ParseSettings(S, OutModel);
-		}
-		else if (Section == TEXT("Properties"))
-		{
-			ParseProperties(S, OutModel);
-		}
-		else if (Section == TEXT("Includes"))
-		{
-			ParseIncludes(S, OutModel);
-		}
-		else if (Section == TEXT("Slab"))
-		{
-			ParseSlab(S, OutModel);
-		}
-		else if (Section == TEXT("Value"))
-		{
-			ParseValue(S, OutModel);
-		}
-		else if (Section == TEXT("FrontMaterial"))
-		{
-			ParseFrontMaterial(S, OutModel);
-		}
-		else if (Section == TEXT("Opacity"))
-		{
-			ParseMaterialOutput(S, OutModel.OpacityValueName, TEXT("Opacity"));
-		}
-		else if (Section == TEXT("OpacityMask"))
-		{
-			ParseMaterialOutput(S, OutModel.OpacityMaskValueName, TEXT("OpacityMask"));
-		}
-		else if (Section == TEXT("Surface") || Section == TEXT("PostProcess") || Section == TEXT("UI") || Section == TEXT("Vertex"))
-		{
-			const bool bIsSurface = (Section != TEXT("Vertex"));
-			FString SigInner;
-			if (!S.ReadBalanced(TEXT('('), TEXT(')'), SigInner))
+			S.Advance(); // '#'
+			FString Directive;
+			if (S.ReadIdentifier(Directive) && Directive == TEXT("include"))
 			{
-				return false;
-			}
-			TArray<FShaderLabEntryParam> Params;
-			if (!ParseEntryParams(SigInner, Params))
-			{
-				S.Error(FString::Printf(TEXT("%s has a malformed parameter signature"), *Section));
-				return false;
-			}
-			FString Body;
-			int32 BodyLine = 0;
-			if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Body, &BodyLine))
-			{
-				return false;
-			}
-			if (bIsSurface)
-			{
-				if (OutModel.bHasSurface)
-				{
-					S.Error(TEXT("A shader may declare only one pixel entry (Surface/PostProcess/UI)"));
-					return false;
-				}
-				OutModel.SurfaceParams = MoveTemp(Params);
-				OutModel.SurfaceBody = MoveTemp(Body);
-				OutModel.SurfaceBodyLine = BodyLine;
-				OutModel.bHasSurface = true;
-				OutModel.SurfaceEntry = (Section == TEXT("PostProcess")) ? EShaderLabEntry::PostProcess
-					: (Section == TEXT("UI")) ? EShaderLabEntry::UI
-					: EShaderLabEntry::Surface;
+				ParseInclude(S, OutModel);
 			}
 			else
 			{
-				OutModel.VertexParams = MoveTemp(Params);
-				OutModel.VertexBody = MoveTemp(Body);
-				OutModel.VertexBodyLine = BodyLine;
-				OutModel.bHasVertex = true;
+				S.SkipToEndOfLine();
 			}
+			continue;
+		}
+
+		FString Token;
+		if (!S.ReadIdentifier(Token))
+		{
+			S.Error(FString::Printf(TEXT("Expected a ShaderLab macro or #include, found '%c'"), S.Peek()));
+			return false;
+		}
+
+		if (Token == TEXT("SL_SETTINGS"))
+		{
+			ParseSettings(S, OutModel);
+		}
+		else if (Token == TEXT("SL_PROPERTY"))
+		{
+			ParseProperty(S, OutModel);
+		}
+		else if (Token == TEXT("SL_SURFACE") || Token == TEXT("SL_POSTPROCESS") || Token == TEXT("SL_UI") || Token == TEXT("SL_VERTEX"))
+		{
+			ParseEntry(S, OutModel, Token);
+		}
+		else if (Token == TEXT("SL_SLAB"))
+		{
+			ParseSlab(S, OutModel);
+		}
+		else if (Token == TEXT("SL_VALUE"))
+		{
+			ParseValue(S, OutModel);
+		}
+		else if (Token == TEXT("SL_FRONTMATERIAL"))
+		{
+			ParseFrontMaterial(S, OutModel);
+		}
+		else if (Token == TEXT("SL_OPACITY"))
+		{
+			ParseMaterialOutput(S, OutModel.OpacityValueName, TEXT("SL_OPACITY"));
+		}
+		else if (Token == TEXT("SL_OPACITY_MASK"))
+		{
+			ParseMaterialOutput(S, OutModel.OpacityMaskValueName, TEXT("SL_OPACITY_MASK"));
 		}
 		else
 		{
-			S.Error(FString::Printf(TEXT("Unknown section '%s'"), *Section));
+			S.Error(FString::Printf(TEXT("Unexpected token '%s' (expected a SL_ macro or #include)"), *Token));
 			return false;
 		}
 	}
@@ -1024,24 +1059,24 @@ bool FShaderLabParser::Parse(
 	const bool bHasMultiSlab = OutModel.Slabs.Num() > 0 || OutModel.TopologyRoot != INDEX_NONE;
 	if (OutModel.bHasSurface && bHasMultiSlab)
 	{
-		S.Error(TEXT("Use either a single Surface(...) or named Slab blocks with FrontMaterial, not both"));
+		S.Error(TEXT("Use either a single SL_SURFACE(...) or SL_SLAB blocks with SL_FRONTMATERIAL, not both"));
 		return false;
 	}
 	if (!OutModel.bHasSurface && !bHasMultiSlab)
 	{
-		S.Error(TEXT("Shader must declare a Surface(...) entry point, or Slab blocks with a FrontMaterial expression"));
+		S.Error(TEXT("Shader must declare a SL_SURFACE(...) entry point, or SL_SLAB blocks with a SL_FRONTMATERIAL expression"));
 		return false;
 	}
 	if (bHasMultiSlab)
 	{
 		if (OutModel.Slabs.Num() == 0)
 		{
-			S.Error(TEXT("FrontMaterial requires at least one Slab block"));
+			S.Error(TEXT("SL_FRONTMATERIAL requires at least one SL_SLAB block"));
 			return false;
 		}
 		if (OutModel.TopologyRoot == INDEX_NONE)
 		{
-			S.Error(TEXT("Slab blocks require a 'FrontMaterial = ...;' topology expression"));
+			S.Error(TEXT("SL_SLAB blocks require a SL_FRONTMATERIAL(...) topology expression"));
 			return false;
 		}
 	}
@@ -1051,18 +1086,18 @@ bool FShaderLabParser::Parse(
 	const EShaderLabDomain Domain = OutModel.Settings.Domain;
 	if (Domain == EShaderLabDomain::PostProcess && !(OutModel.bHasSurface && OutModel.SurfaceEntry == EShaderLabEntry::PostProcess))
 	{
-		S.Error(TEXT("Domain = PostProcess requires a PostProcess(inout FShaderLabPostProcess) entry"));
+		S.Error(TEXT("Domain = PostProcess requires a SL_POSTPROCESS(inout FShaderLabPostProcess) entry"));
 		return false;
 	}
 	if (Domain == EShaderLabDomain::UI && !(OutModel.bHasSurface && OutModel.SurfaceEntry == EShaderLabEntry::UI))
 	{
-		S.Error(TEXT("Domain = UI requires a UI(inout FShaderLabUI) entry"));
+		S.Error(TEXT("Domain = UI requires a SL_UI(inout FShaderLabUI) entry"));
 		return false;
 	}
 	if ((Domain == EShaderLabDomain::Surface || Domain == EShaderLabDomain::Decal) && OutModel.bHasSurface
 		&& OutModel.SurfaceEntry != EShaderLabEntry::Surface)
 	{
-		S.Error(TEXT("Surface/Decal domains require a Surface entry (or Slab blocks), not PostProcess/UI"));
+		S.Error(TEXT("Surface/Decal domains require a SL_SURFACE entry (or SL_SLAB blocks), not PostProcess/UI"));
 		return false;
 	}
 

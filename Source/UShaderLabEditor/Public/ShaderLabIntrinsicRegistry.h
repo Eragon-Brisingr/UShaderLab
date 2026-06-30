@@ -15,10 +15,25 @@ enum class EShaderLabIntrinsicFrequency : uint8
 	VertexOnly,
 };
 
+/** One formal parameter of an intrinsic, used only to generate the IDE authoring stub signature. */
+struct FShaderLabIntrinsicParam
+{
+	/** HLSL type of the parameter, e.g. "int", "float". */
+	FString Type;
+	/** Parameter name shown in completion, e.g. "Index". */
+	FString Name;
+	/** Default-value literal for the stub (e.g. "1"); empty means the parameter is required. */
+	FString DefaultLiteral;
+};
+
 /**
  * Describes one `UE::NodeName(...)` intrinsic: how to build the backing material expression node,
  * which of its outputs to read, and what it requires of the material. The Custom-node input type is
  * derived by the engine from the connected node's real output type, so no output type is declared here.
+ *
+ * The ReturnType/Params/Doc fields carry no runtime meaning — they exist so `ShaderLab.IDE.Prepare`
+ * can emit a `namespace UE { ... }` HLSL stub header from this single source of truth, giving the IDE
+ * member/signature completion for `UE::` calls without any drift from the real registration.
  */
 struct FShaderLabIntrinsicDesc
 {
@@ -29,6 +44,15 @@ struct FShaderLabIntrinsicDesc
 
 	/** Stage restriction; misuse is a build error. */
 	EShaderLabIntrinsicFrequency Frequency = EShaderLabIntrinsicFrequency::Any;
+
+	/** HLSL return type for the authoring stub, e.g. "float2"/"float3"/"float". Required (see Register). */
+	FString ReturnType;
+
+	/** Formal parameters for the authoring stub (empty for the common no-arg intrinsics). */
+	TArray<FShaderLabIntrinsicParam> Params;
+
+	/** Optional one-line doc surfaced as a comment above the stub. */
+	FString Doc;
 
 	/**
 	 * Create the backing expression node and add it to `Material`'s expression collection. `ConstArgs`
@@ -54,6 +78,9 @@ public:
 
 	/** Lookup by name; nullptr if unknown. */
 	const FShaderLabIntrinsicDesc* Find(FName Name) const;
+
+	/** Visit every registered intrinsic (used by ShaderLab.IDE.Prepare to generate the UE:: stub header). */
+	void ForEach(TFunctionRef<void(const FShaderLabIntrinsicDesc&)> Fn) const;
 
 private:
 	FShaderLabIntrinsicRegistry();
