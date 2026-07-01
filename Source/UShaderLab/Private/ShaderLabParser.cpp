@@ -9,10 +9,10 @@
 // /Plugin/ShaderLab/ShaderLabDSL.ush as empty expansions). This parser scans the top-level
 // constructs — `#include`s, `SL_SETTINGS`, `SL_PROPERTY` + a following HLSL declaration, the
 // `SL_SURFACE/POSTPROCESS/UI/VERTEX/SLAB/VALUE` markers + their functions, and the standalone
-// `SL_FRONTMATERIAL/OPACITY/OPACITY_MASK` — and rebuilds the same FShaderLabModel the old DSL did.
-// Everything not annotated (the authoring-shim `#include`, the macros, the property globals' editor
-// presence) never reaches the shader compiler: the graph builder only consumes entry-function bodies
-// and rewrites UE:: calls into expression-node inputs.
+// `SL_FRONTMATERIAL/OPACITY/OPACITY_MASK` — into an FShaderLabModel.
+// Only entry-function bodies reach the shader compiler (the graph builder consumes them and rewrites
+// UE_ calls into expression-node inputs); the authoring-shim `#include`, the macros and the property
+// globals exist purely for the editor and are dropped here.
 
 namespace ShaderLabParser_Private
 {
@@ -273,7 +273,10 @@ namespace ShaderLabParser_Private
 			}
 		}
 
-		/** Read verbatim up to a top-level ';' (respecting parens); does not consume the ';'. */
+		/**
+		 * Read verbatim up to a top-level ';' (paren depth 0), skipping over string/char literals and
+		 * comments so a ';' inside them does not terminate early. Does not consume the ';'.
+		 */
 		bool ReadUntilSemicolon(FString& Out)
 		{
 			FString T;
@@ -281,6 +284,32 @@ namespace ShaderLabParser_Private
 			while (!IsEnd())
 			{
 				const TCHAR C = Peek();
+				if (C == TEXT('"') || C == TEXT('\''))
+				{
+					const TCHAR Quote = C;
+					T.AppendChar(Advance());
+					while (!IsEnd() && Peek() != Quote)
+					{
+						const TCHAR S = Advance();
+						T.AppendChar(S);
+						if (S == TEXT('\\') && !IsEnd()) { T.AppendChar(Advance()); }
+					}
+					if (!IsEnd()) { T.AppendChar(Advance()); }
+					continue;
+				}
+				if (C == TEXT('/') && Peek(1) == TEXT('/'))
+				{
+					while (!IsEnd() && Peek() != TEXT('\n')) { T.AppendChar(Advance()); }
+					continue;
+				}
+				if (C == TEXT('/') && Peek(1) == TEXT('*'))
+				{
+					T.AppendChar(Advance());
+					T.AppendChar(Advance());
+					while (!IsEnd() && !(Peek() == TEXT('*') && Peek(1) == TEXT('/'))) { T.AppendChar(Advance()); }
+					if (!IsEnd()) { T.AppendChar(Advance()); T.AppendChar(Advance()); }
+					continue;
+				}
 				if (C == TEXT(';') && Paren == 0)
 				{
 					break;
@@ -450,7 +479,9 @@ namespace ShaderLabParser_Private
 		const FString Leaf = FPaths::GetCleanFilename(IncludePath);
 		return Leaf == TEXT("ShaderLab.ush")
 			|| Leaf == TEXT("ShaderLabDSL.ush")
-			|| Leaf == TEXT("ShaderLabCommon.ush");
+			|| Leaf == TEXT("ShaderLabCommon.ush")
+			|| Leaf == TEXT("ShaderLabUENode.ush")
+			|| Leaf == TEXT("ShaderLabUEFunctions.ush");
 	}
 }
 
@@ -540,8 +571,8 @@ namespace
 		}
 	}
 
-	/** Apply one `Key = Value` SL_PROPERTY specifier. */
-	void ApplyPropertySpecifier(FScanner& S, const FString& ArgRaw, FShaderLabProperty& Prop)
+	/** Apply one `Key = Value` SL_PROPERTY specifier. Diagnostics are reported at (ErrLine, ErrCol). */
+	void ApplyPropertySpecifier(FScanner& S, const FString& ArgRaw, FShaderLabProperty& Prop, int32 ErrLine, int32 ErrCol)
 	{
 		const FString Arg = ArgRaw.TrimStartAndEnd();
 		if (Arg.IsEmpty())
@@ -552,7 +583,7 @@ namespace
 		if (!Arg.Split(TEXT("="), &Key, &Value))
 		{
 			S.Error(FString::Printf(TEXT("Property '%s' has malformed specifier '%s' (expected Key = Value)"),
-				*Prop.Name.ToString(), *Arg));
+				*Prop.Name.ToString(), *Arg), ErrLine, ErrCol);
 			return;
 		}
 		Key = Key.TrimStartAndEnd();
@@ -562,7 +593,7 @@ namespace
 		{
 			Prop.DisplayName = Value.TrimQuotes();
 		}
-		else if (Key == TEXT("Group"))
+		else if (Key == TEXT("Category"))
 		{
 			Prop.Group = Value.TrimQuotes();
 		}
@@ -576,11 +607,17 @@ namespace
 		}
 		else if (Key == TEXT("Range"))
 		{
-			const TArray<FString> Comps = SplitTopLevel(
-				Value.Replace(TEXT("("), TEXT("")).Replace(TEXT(")"), TEXT("")), TEXT(','));
+			// Trim exactly the one wrapping (...) then split — preserves paren-awareness of the interior.
+			if (!Value.StartsWith(TEXT("(")) || !Value.EndsWith(TEXT(")")))
+			{
+				S.Error(FString::Printf(TEXT("Property '%s' Range expects (min,max)"), *Prop.Name.ToString()), ErrLine, ErrCol);
+				return;
+			}
+			const FString Inner = Value.Mid(1, Value.Len() - 2);
+			const TArray<FString> Comps = SplitTopLevel(Inner, TEXT(','));
 			if (Comps.Num() != 2)
 			{
-				S.Error(FString::Printf(TEXT("Property '%s' Range expects (min,max)"), *Prop.Name.ToString()));
+				S.Error(FString::Printf(TEXT("Property '%s' Range expects (min,max)"), *Prop.Name.ToString()), ErrLine, ErrCol);
 				return;
 			}
 			Prop.bHasRange = true;
@@ -589,13 +626,16 @@ namespace
 		}
 		else
 		{
-			S.Error(FString::Printf(TEXT("Property '%s' has unknown specifier '%s'"), *Prop.Name.ToString(), *Key));
+			S.Error(FString::Printf(TEXT("Property '%s' has unknown specifier '%s'"), *Prop.Name.ToString(), *Key), ErrLine, ErrCol);
 		}
 	}
 
 	void ParseProperty(FScanner& S, FShaderLabModel& Model)
 	{
-		// SL_PROPERTY( <specifiers> )
+		// SL_PROPERTY( <specifiers> ) — record the '(' position so specifier errors point at the macro.
+		S.SkipTrivia();
+		const int32 SpecLine = S.Line;
+		const int32 SpecCol = S.Column;
 		FString SpecInner;
 		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SpecInner))
 		{
@@ -604,6 +644,8 @@ namespace
 
 		FShaderLabProperty Prop;
 		Prop.SortPriority = Model.Properties.Num();
+		int32 NameLine = SpecLine;
+		int32 NameCol = SpecCol;
 
 		// The HLSL declaration following the macro determines name + type + default.
 		S.SkipTrivia();
@@ -623,13 +665,20 @@ namespace
 				S.Error(TEXT("StaticBool `#define` is missing a name"));
 				return;
 			}
-			// Remainder of the line is the value (1/0/true/false).
+			NameLine = S.Line;
+			NameCol = S.Column;
+			// Remainder of the line is the value (1/0/true/false), minus any trailing comment.
 			FString ValueLine;
 			while (!S.IsEnd() && S.Peek() != TEXT('\n'))
 			{
 				ValueLine.AppendChar(S.Advance());
 			}
-			ValueLine = ValueLine.TrimStartAndEnd();
+			int32 Cut = ValueLine.Len();
+			const int32 LineComment = ValueLine.Find(TEXT("//"));
+			const int32 BlockComment = ValueLine.Find(TEXT("/*"));
+			if (LineComment != INDEX_NONE) { Cut = FMath::Min(Cut, LineComment); }
+			if (BlockComment != INDEX_NONE) { Cut = FMath::Min(Cut, BlockComment); }
+			ValueLine = ValueLine.Left(Cut).TrimStartAndEnd();
 			Prop.Name = FName(*Name);
 			Prop.Type = EShaderLabPropertyType::StaticBool;
 			if (!ParseBool(ValueLine, Prop.bStaticBoolDefault))
@@ -657,6 +706,8 @@ namespace
 				S.Error(FString::Printf(TEXT("Property of type '%s' is missing a name"), *TypeTok));
 				return;
 			}
+			NameLine = S.Line;
+			NameCol = S.Column;
 			Prop.Name = FName(*Name);
 
 			const bool bIsTexture = (Prop.Type == EShaderLabPropertyType::Texture2D || Prop.Type == EShaderLabPropertyType::TextureCube);
@@ -717,7 +768,7 @@ namespace
 		// Specifiers (override SortPriority/DisplayName/etc.).
 		for (const FString& Arg : SplitTopLevel(SpecInner, TEXT(',')))
 		{
-			ApplyPropertySpecifier(S, Arg, Prop);
+			ApplyPropertySpecifier(S, Arg, Prop, SpecLine, SpecCol);
 			if (S.bFailed)
 			{
 				return;
@@ -729,7 +780,7 @@ namespace
 		}
 		if (Model.FindProperty(Prop.Name) != nullptr)
 		{
-			S.Error(FString::Printf(TEXT("Duplicate property name '%s'"), *Prop.Name.ToString()));
+			S.Error(FString::Printf(TEXT("Duplicate property name '%s'"), *Prop.Name.ToString()), NameLine, NameCol);
 			return;
 		}
 		Model.Properties.Add(MoveTemp(Prop));
@@ -802,6 +853,8 @@ namespace
 		{
 			return;
 		}
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
 		FString Name, SigInner, Body;
 		int32 BodyLine = 0;
 		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
@@ -811,11 +864,17 @@ namespace
 		TArray<FShaderLabEntryParam> Params;
 		if (!ParseEntryParams(SigInner, Params) || Params.Num() < 1)
 		{
-			S.Error(FString::Printf(TEXT("Slab '%s' must take an (inout FShaderLabSurface) parameter"), *Name));
+			S.Error(FString::Printf(TEXT("Slab '%s' must take an (inout FShaderLabSurface) parameter"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		const FName SlabName(*Name);
+		if (Model.Slabs.ContainsByPredicate([&SlabName](const FShaderLabSlab& E) { return E.Name == SlabName; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate slab name '%s'"), *Name), DeclLine, DeclCol);
 			return;
 		}
 		FShaderLabSlab Slab;
-		Slab.Name = FName(*Name);
+		Slab.Name = SlabName;
 		Slab.OutParamName = Params.Last().Name;
 		Slab.Body = MoveTemp(Body);
 		Slab.BodyLine = BodyLine;
@@ -829,14 +888,22 @@ namespace
 		{
 			return;
 		}
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
 		FString Name, SigInner, Body;
 		int32 BodyLine = 0;
 		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
 		{
 			return;
 		}
+		const FName ValueName(*Name);
+		if (Model.Values.ContainsByPredicate([&ValueName](const FShaderLabValue& E) { return E.Name == ValueName; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate value name '%s'"), *Name), DeclLine, DeclCol);
+			return;
+		}
 		FShaderLabValue Value;
-		Value.Name = FName(*Name);
+		Value.Name = ValueName;
 		Value.Body = MoveTemp(Body);
 		Value.BodyLine = BodyLine;
 		Model.Values.Add(MoveTemp(Value));
@@ -927,24 +994,30 @@ namespace
 			Node.bHasFactor = true;
 			if (!ParseTopoFactor(S, Node.Factor)) { return INDEX_NONE; }
 		}
+		S.SkipTrivia();
+		if (S.Peek() == TEXT(','))
+		{
+			S.Error(FString::Printf(TEXT("Topology operator '%s' has too many arguments"), *Name));
+			return INDEX_NONE;
+		}
 		if (!S.Expect(TEXT(')'), TEXT("to close topology operator"))) { return INDEX_NONE; }
 		return Model.Topology.Add(Node);
 	}
 
 	void ParseFrontMaterial(FScanner& S, FShaderLabModel& Model)
 	{
-		// SL_FRONTMATERIAL( <topology expression> )
-		FString Inner;
-		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
+		// SL_FRONTMATERIAL( <topology expression> ) — parsed in place on the main scanner so topology
+		// diagnostics report the real .usl line/column.
+		if (!S.Expect(TEXT('('), TEXT("after SL_FRONTMATERIAL")))
 		{
 			return;
 		}
-		FScanner Sub(Inner, S.Errors);
-		Model.TopologyRoot = ParseTopoExpr(Sub, Model);
-		if (Sub.bFailed)
+		Model.TopologyRoot = ParseTopoExpr(S, Model);
+		if (S.bFailed)
 		{
-			S.bFailed = true;
+			return;
 		}
+		S.Expect(TEXT(')'), TEXT("to close SL_FRONTMATERIAL"));
 	}
 
 	/** SL_OPACITY(Name) / SL_OPACITY_MASK(Name): material-level outputs referencing a Value block. */

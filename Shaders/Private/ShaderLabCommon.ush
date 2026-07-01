@@ -4,7 +4,7 @@
 
 #pragma once
 
-// Per-pixel/vertex inputs are read through `UE::NodeName(...)` intrinsics (resolved by the graph
+// Per-pixel/vertex inputs are read through `UE_NodeName(...)` intrinsics (resolved by the graph
 // builder to real material expression nodes), not through a context struct.
 
 // Surface description filled by the Surface(...) body. Defaults mirror the

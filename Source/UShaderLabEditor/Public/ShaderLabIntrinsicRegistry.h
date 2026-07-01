@@ -6,6 +6,7 @@
 
 class UMaterial;
 class UMaterialExpression;
+class UEnum;
 
 /** Shader stage an intrinsic is valid in (used to reject e.g. PixelDepth inside a Vertex body). */
 enum class EShaderLabIntrinsicFrequency : uint8
@@ -24,16 +25,23 @@ struct FShaderLabIntrinsicParam
 	FString Name;
 	/** Default-value literal for the stub (e.g. "1"); empty means the parameter is required. */
 	FString DefaultLiteral;
+	/**
+	 * When non-null, this parameter is a reflected enum passed by token name (e.g.
+	 * `UE_ViewProperty(MEVP_FieldOfView)`). The stub generator emits the enum from it and types the
+	 * parameter as it; the arg validator accepts only its token names. Points at a process-permanent
+	 * native `UEnum` (`StaticEnum<T>()`), so a raw pointer is safe. `Type` is ignored when this is set.
+	 */
+	const UEnum* Enum = nullptr;
 };
 
 /**
- * Describes one `UE::NodeName(...)` intrinsic: how to build the backing material expression node,
+ * Describes one `UE_NodeName(...)` intrinsic: how to build the backing material expression node,
  * which of its outputs to read, and what it requires of the material. The Custom-node input type is
  * derived by the engine from the connected node's real output type, so no output type is declared here.
  *
  * The ReturnType/Params/Doc fields carry no runtime meaning — they exist so `ShaderLab.IDE.Prepare`
- * can emit a `namespace UE { ... }` HLSL stub header from this single source of truth, giving the IDE
- * member/signature completion for `UE::` calls without any drift from the real registration.
+ * can emit `UE_Name(...)` HLSL stub declarations from this single source of truth, giving the IDE
+ * member/signature completion for `UE_` calls without any drift from the real registration.
  */
 struct FShaderLabIntrinsicDesc
 {
@@ -56,7 +64,7 @@ struct FShaderLabIntrinsicDesc
 
 	/**
 	 * Create the backing expression node and add it to `Material`'s expression collection. `ConstArgs`
-	 * are the literal arguments parsed from the call (e.g. {"0","2.0"} for `UE::TextureCoordinate(0,2.0)`).
+	 * are the literal arguments parsed from the call (e.g. {"0","2.0"} for `UE_TextureCoordinate(0,2.0)`).
 	 * Return nullptr and set `OutError` on a bad argument. Contract: this only runs in the editor/cook
 	 * (graphs are editor-only); the cooked runtime never builds a graph.
 	 */
@@ -79,7 +87,7 @@ public:
 	/** Lookup by name; nullptr if unknown. */
 	const FShaderLabIntrinsicDesc* Find(FName Name) const;
 
-	/** Visit every registered intrinsic (used by ShaderLab.IDE.Prepare to generate the UE:: stub header). */
+	/** Visit every registered intrinsic (used by ShaderLab.IDE.Prepare to generate the UE_ stub header). */
 	void ForEach(TFunctionRef<void(const FShaderLabIntrinsicDesc&)> Fn) const;
 
 private:

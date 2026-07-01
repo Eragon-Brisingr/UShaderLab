@@ -1,0 +1,73 @@
+// Copyright FlecsProj. All Rights Reserved.
+//
+// UE_ noise functions — forward to the engine's MaterialExpressionNoise / MaterialExpressionVectorNoise.
+//
+// Enum scheme B: in the editor (SHADERLAB_IDE, defined only by shader-validator) the function selectors
+// are real HLSL `enum`s for best completion/semantics; at compile they fall back to `int` + `#define`
+// (portable — the engine's own shaders avoid `enum` for cross-compiler safety). The engine functions we
+// forward to are invisible to the standalone IDE parser, so we also stub them under SHADERLAB_IDE; the
+// real shader compiler never defines SHADERLAB_IDE, so it uses the true engine functions instead.
+
+#pragma once
+
+#ifdef SHADERLAB_IDE
+	enum ENoiseFunction
+	{
+		NOISEFUNCTION_SimplexTex,
+		NOISEFUNCTION_GradientTex,
+		NOISEFUNCTION_GradientTex3D,
+		NOISEFUNCTION_GradientALU,
+		NOISEFUNCTION_ValueALU,
+		NOISEFUNCTION_VoronoiALU,
+	};
+	enum EVectorNoiseFunction
+	{
+		VNF_CellnoiseALU,
+		VNF_VectorALU,
+		VNF_GradientALU,
+		VNF_CurlALU,
+		VNF_VoronoiALU,
+	};
+	float  MaterialExpressionNoise(float3 Position, float Scale, int Quality, int Function, bool bTurbulence, uint Levels, float OutputMin, float OutputMax, float LevelScale, float FilterWidth, bool bTiling, float RepeatSize) { return 0; }
+	float4 MaterialExpressionVectorNoise(float3 Position, int Quality, int Function, bool bTiling, float TileSize) { return (float4)0; }
+#else
+	#define ENoiseFunction       int
+	#define EVectorNoiseFunction int
+	#define NOISEFUNCTION_SimplexTex    0
+	#define NOISEFUNCTION_GradientTex   1
+	#define NOISEFUNCTION_GradientTex3D 2
+	#define NOISEFUNCTION_GradientALU   3
+	#define NOISEFUNCTION_ValueALU      4
+	#define NOISEFUNCTION_VoronoiALU    5
+	#define VNF_CellnoiseALU 0
+	#define VNF_VectorALU    1
+	#define VNF_GradientALU  2
+	#define VNF_CurlALU      3
+	#define VNF_VoronoiALU   4
+#endif
+
+// Full-control scalar noise — forwards directly to the engine implementation.
+float UE_NoiseAdvanced(float3 Position, float Scale, ENoiseFunction Function, int Quality, bool bTurbulence,
+	uint Levels, float OutputMin, float OutputMax, float LevelScale, float FilterWidth, bool bTiling, float RepeatSize)
+{
+	return MaterialExpressionNoise(Position, Scale, Quality, Function, bTurbulence, Levels,
+		OutputMin, OutputMax, LevelScale, FilterWidth, bTiling, RepeatSize);
+}
+
+// Simple scalar noise with the material Noise node's defaults (Simplex, turbulent, 6 octaves, [-1,1]).
+float UE_Noise(float3 Position, float Scale)
+{
+	return UE_NoiseAdvanced(Position, Scale, NOISEFUNCTION_SimplexTex, 1, true, 6, -1.0, 1.0, 2.0, 0.0, false, 512.0);
+}
+
+// Full-control vector noise — forwards directly to the engine implementation.
+float4 UE_VectorNoiseAdvanced(float3 Position, EVectorNoiseFunction Function, int Quality, bool bTiling, float TileSize)
+{
+	return MaterialExpressionVectorNoise(Position, Quality, Function, bTiling, TileSize);
+}
+
+// Simple vector noise with the material VectorNoise node's defaults (Cellnoise).
+float4 UE_VectorNoise(float3 Position)
+{
+	return UE_VectorNoiseAdvanced(Position, VNF_CellnoiseALU, 1, false, 300.0);
+}

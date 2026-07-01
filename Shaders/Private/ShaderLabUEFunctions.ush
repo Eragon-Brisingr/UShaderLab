@@ -1,0 +1,10 @@
+// Copyright FlecsProj. All Rights Reserved.
+//
+// Aggregator for the ShaderLab `UE_` HLSL library functions. This header only includes the per-category
+// implementation files under UEFunctions/. It is auto-included into every generated Custom node (so the
+// forwarders compile) and pulled in by the ShaderLab.ush authoring umbrella (so they complete in the IDE).
+
+#pragma once
+
+#include "/Plugin/ShaderLab/Private/UEFunctions/Noise.ush"
+#include "/Plugin/ShaderLab/Private/UEFunctions/Transform.ush"

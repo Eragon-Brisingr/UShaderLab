@@ -45,7 +45,7 @@
 //   SL_SETTINGS : Domain, BlendMode, TwoSided, OpacityMaskClipValue, <reflection-allowlist keys...>
 //                 Domain    = Surface | PostProcess | UI | Decal
 //                 BlendMode = Opaque | Masked | Translucent | Additive | Modulate
-//   SL_PROPERTY : DisplayName, Group, SortPriority, Range (Scalar only), DefaultTexture (textures only)
+//   SL_PROPERTY : DisplayName, Category, SortPriority, Range (Scalar only), DefaultTexture (textures only)
 //
 // Topology operators (used inside SL_FRONTMATERIAL):
 //   VerticalLayer(Top, Base, Thickness) | HorizontalMix(Background, Foreground, Mix)
