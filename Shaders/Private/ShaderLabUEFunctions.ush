@@ -7,4 +7,6 @@
 #pragma once
 
 #include "/Plugin/ShaderLab/Private/UEFunctions/Noise.ush"
-#include "/Plugin/ShaderLab/Private/UEFunctions/Transform.ush"
+#include "/Plugin/ShaderLab/Private/UEFunctions/Rotation.ush"
+#include "/Plugin/ShaderLab/Private/UEFunctions/Transform.ush"          // generated (UE_Transform*VectorTo*)
+#include "/Plugin/ShaderLab/Private/UEFunctions/TransformPosition.ush"  // generated (UE_Transform*PositionTo*)
