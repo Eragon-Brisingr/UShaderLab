@@ -25,7 +25,12 @@ public:
 	/** Scan every search root and (re)register all discovered shaders. */
 	void DiscoverAndRegisterAll();
 
-	/** Parse a single `.usl` file and (re)register its material. Returns null on parse error. */
+	/**
+	 * Parse a single `.usl` file and (re)register its material. In the editor a parse error still
+	 * registers a poison base (carrying the diagnostics) so the error surfaces through the shader
+	 * compile path; only a file-read failure (or the cooked runtime, which has no graph builder)
+	 * returns null.
+	 */
 	UMaterial* RebuildFromFile(const FString& FilePath);
 
 private:

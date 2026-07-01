@@ -25,4 +25,14 @@ public:
 	 * compilation — callers decide when to compile. Returns false with diagnostics on failure.
 	 */
 	static bool BuildInto(UMaterial& Material, const FShaderLabModel& Model, TArray<FString>& OutErrors);
+
+	/**
+	 * Replace `Material`'s graph with a minimal Substrate material whose single Custom node emits a
+	 * `#line`-mapped `#error` for `Diagnostics`, so it deliberately fails to compile with those messages
+	 * mapped back to `SrcPath` (an absolute, forward-slashed .usl path). This routes .usl parse/build
+	 * errors through the standard shader-compile path — MIC editor red text, GetCompileErrors, cook —
+	 * instead of dropping them. The graph itself is always valid; the failure is intentional and happens
+	 * at shader compile. Does NOT trigger compilation (the caller decides when).
+	 */
+	static void BuildPoisonInto(UMaterial& Material, const TArray<FString>& Diagnostics, const FString& SrcPath);
 };

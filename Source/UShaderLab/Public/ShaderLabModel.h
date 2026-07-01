@@ -148,6 +148,15 @@ struct USHADERLAB_API FShaderLabModel
 	/** Source file this model was parsed from (for diagnostics / hashing context). */
 	FString SourceFilePath;
 
+	/**
+	 * Diagnostics captured when a valid model could NOT be built (e.g. parse errors). When non-empty this
+	 * is an "error model": only ShaderName/SourceFilePath are meaningful, and the editor graph builder
+	 * emits a poison material whose shader deliberately fails to compile with these messages (mapped back
+	 * to the .usl). That routes parse errors through the standard shader-compile path — MIC editor red
+	 * text, GetCompileErrors, cook — exactly like an HLSL error, instead of being silently swallowed.
+	 */
+	TArray<FString> LoadErrors;
+
 	FShaderLabSettings Settings;
 
 	/**

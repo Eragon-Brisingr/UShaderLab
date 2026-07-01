@@ -4,6 +4,7 @@
 
 #include "Misc/CoreDelegates.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "ShaderLabDiscovery.h"
 #include "ShaderLabMaterialRegistry.h"
 #include "ShaderLabModel.h"
@@ -74,7 +75,28 @@ UMaterial* UShaderLabSubsystem::RebuildFromFile(const FString& FilePath)
 		{
 			UE_LOG(LogShaderLabSubsystem, Error, TEXT("ShaderLab parse error in %s %s"), *FilePath, *E.ToString());
 		}
+
+#if WITH_EDITOR
+		// Contract: a broken .usl must not silently keep the last-good material. Register an "error model"
+		// carrying the parse diagnostics — the editor graph builder turns it into a poison material whose
+		// shader fails to compile with these errors mapped back to the source, so they surface through the
+		// standard shader-compile path (MIC editor red text, cook) exactly like an HLSL error. The cooked
+		// runtime has no graph builder, so there it stays a hard skip (a broken .usl is a cook-time bug).
+		FString SrcPath = FPaths::ConvertRelativePathToFull(FilePath);
+		SrcPath.ReplaceInline(TEXT("\\"), TEXT("/"));
+
+		FShaderLabModel ErrorModel;
+		ErrorModel.ShaderName = FPaths::GetBaseFilename(FilePath);
+		ErrorModel.SourceFilePath = FilePath;
+		for (const FShaderLabParseError& E : Errors)
+		{
+			ErrorModel.LoadErrors.Add(FString::Printf(
+				TEXT("%s(%d,%d): error: %s"), *SrcPath, E.Line, E.Column, *E.Message));
+		}
+		return FShaderLabMaterialRegistry::Get().RegisterFromModel(ErrorModel);
+#else
 		return nullptr;
+#endif
 	}
 
 	return FShaderLabMaterialRegistry::Get().RegisterFromModel(Model);
