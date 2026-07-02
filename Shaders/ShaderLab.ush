@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // ShaderLab authoring umbrella — `#include "/Plugin/ShaderLab/ShaderLab.ush"` at the top of every .usl
 // for IDE completion. This header is NOT compiled: the ShaderLab parser strips it (only entry-function

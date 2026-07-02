@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #pragma once
 
@@ -96,6 +96,32 @@ struct USHADERLAB_API FShaderLabValue
 	FName Name;
 	FString Body;
 	int32 BodyLine = 0;
+};
+
+/**
+ * A `SL_INTERPOLATOR() floatN <Name>(){ return <vertex-frequency HLSL>; }` block: a value computed at
+ * vertex frequency and interpolated to the pixel shader (backed by UMaterialExpressionVertexInterpolator).
+ * Read in a pixel body via `UE_Interpolator(Name)`, or used as a topology mix factor when scalar.
+ */
+struct USHADERLAB_API FShaderLabInterpolator
+{
+	FName Name;
+	/** HLSL return type: one of float/float2/float3/float4 (validated by the parser). */
+	FString ReturnType;
+	FString Body;
+	int32 BodyLine = 0;
+};
+
+/**
+ * A verbatim chunk of free top-level HLSL (function / struct / global / `#define`) written directly in
+ * the `.usl`. Emitted into a generated `.gen.ush` at file scope (in source order) and #included by every
+ * generated Custom node, so it is defined-before-use for all pixel/vertex bodies regardless of the
+ * translator's per-node compile order. Line is the 1-based source line of the chunk's first character.
+ */
+struct USHADERLAB_API FShaderLabLocalCode
+{
+	FString Text;
+	int32 Line = 0;
 };
 
 /** Substrate topology operators (short DSL aliases mapping to engine Substrate expression nodes). */
@@ -197,8 +223,17 @@ struct USHADERLAB_API FShaderLabModel
 	FString VertexBody;
 	int32 VertexBodyLine = 0;
 
+	// Vertex interpolators (optional): VS-frequency values interpolated to the pixel shader.
+	TArray<FShaderLabInterpolator> Interpolators;
+
+	// Free top-level HLSL captured verbatim (helpers/structs/globals/#defines), in source order.
+	TArray<FShaderLabLocalCode> LocalCode;
+
 	/** Find a property by name (nullptr if absent). */
 	const FShaderLabProperty* FindProperty(FName InName) const;
+
+	/** Find an interpolator by name (nullptr if absent). */
+	const FShaderLabInterpolator* FindInterpolator(FName InName) const;
 
 	/** True if any property is a StaticBool (drives shader-map permutation count). */
 	bool HasStaticSwitches() const;

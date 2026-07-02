@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Editor-only (SHADERLAB_IDE) stubs for the engine material HLSL symbols that the generated transform
 // libraries (Transform.ush / TransformPosition.ush) call. shader-validator can't see the engine's

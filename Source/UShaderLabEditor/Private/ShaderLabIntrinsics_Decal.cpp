@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Decal intrinsics (meaningful in the Decal domain; the instance/domain gates usage).
 

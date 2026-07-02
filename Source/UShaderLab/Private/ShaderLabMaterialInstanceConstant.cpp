@@ -1,10 +1,14 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #include "ShaderLabMaterialInstanceConstant.h"
 
 #include "Materials/Material.h"
+#include "ShaderLabMaterialAssetUserData.h"
 #include "ShaderLabMaterialRegistry.h"
+#include "UObject/AssetRegistryTagsContext.h"
 #include "UObject/Package.h"
+
+const FName UShaderLabMaterialInstanceConstant::ShaderLabPathTagName(TEXT("ShaderLabPath"));
 
 bool UShaderLabMaterialInstanceConstant::HasOverridenBaseProperties() const
 {
@@ -25,3 +29,34 @@ bool UShaderLabMaterialInstanceConstant::HasOverridenBaseProperties() const
 
 	return Super::HasOverridenBaseProperties();
 }
+
+FString UShaderLabMaterialInstanceConstant::GetShaderLabPath(const UMaterialInterface* Material)
+{
+	// Walk parent -> ... -> ShaderLab base material; the base carries the source .usl virtual path.
+	const UMaterialInterface* Current = Material;
+	while (Current)
+	{
+		if (const UShaderLabMaterialAssetUserData* UserData =
+			const_cast<UMaterialInterface*>(Current)->GetAssetUserData<UShaderLabMaterialAssetUserData>())
+		{
+			return UserData->ShaderLabPath;
+		}
+		const UMaterialInstance* Instance = Cast<UMaterialInstance>(Current);
+		Current = Instance ? ToRawPtr(Instance->Parent) : nullptr;
+	}
+	return FString();
+}
+
+#if WITH_EDITOR
+void UShaderLabMaterialInstanceConstant::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
+{
+	Super::GetAssetRegistryTags(Context);
+
+	// Export the source .usl virtual path so users can filter ShaderLab instances in the Content Browser.
+	const FString Path = GetShaderLabPath(this);
+	if (!Path.IsEmpty())
+	{
+		Context.AddTag(FAssetRegistryTag(ShaderLabPathTagName, Path, FAssetRegistryTag::TT_Alphabetical));
+	}
+}
+#endif

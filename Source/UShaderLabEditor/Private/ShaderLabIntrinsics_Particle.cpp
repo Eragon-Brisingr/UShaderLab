@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Particle / sprite intrinsics. These only produce meaningful values on particle vertex factories;
 // the instance enables the matching usage, so there is no base-level usage gate here.

@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Mesh / surface attribute intrinsics (vertex normals/tangents, colors, UVs).
 

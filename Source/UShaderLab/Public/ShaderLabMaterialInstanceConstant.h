@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #pragma once
 
@@ -31,4 +31,20 @@ public:
 	//~ UMaterialInstance interface
 	virtual bool HasOverridenBaseProperties() const override;
 	//~ End UMaterialInstance interface
+
+#if WITH_EDITOR
+	//~ UObject interface
+	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
+	//~ End UObject interface
+#endif
+
+	/** Asset-registry tag key exposing the source `.usl` virtual path for Content Browser filtering. */
+	static const FName ShaderLabPathTagName;
+
+	/**
+	 * Resolve the source `.usl` virtual path for a material by walking up the parent chain to the
+	 * ShaderLab base material and reading its UShaderLabMaterialAssetUserData. Empty if not a ShaderLab
+	 * material. Works for any instance depth (child instances inherit the root's path).
+	 */
+	static FString GetShaderLabPath(const UMaterialInterface* Material);
 };

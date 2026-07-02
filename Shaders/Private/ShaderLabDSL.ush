@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // ShaderLab DSL vocabulary — the UFUNCTION/UPROPERTY-style annotation macros that mark up an
 // otherwise-plain-HLSL `.usl` file. Every macro expands to NOTHING for the preprocessor (and for
@@ -37,6 +37,18 @@
 #define SL_FRONTMATERIAL(...)     // standalone: SL_FRONTMATERIAL(VerticalLayer(Coat, Metal, Thickness))
 #define SL_OPACITY(...)           // standalone: SL_OPACITY(SomeValueName)
 #define SL_OPACITY_MASK(...)      // standalone: SL_OPACITY_MASK(SomeValueName)
+
+// Vertex Interpolator: precedes `floatN Name() { return <vertex-frequency HLSL>; }` — a value computed
+// per-vertex and interpolated to the pixel shader (backed by a UMaterialExpressionVertexInterpolator).
+// Read it in a pixel body with `UE_Interpolator(Name)`, or use a scalar one as a topology mix factor.
+#define SL_INTERPOLATOR(...)
+
+// IDE-only: `UE_Interpolator(Name)` reads the interpolator's value. In the editor it expands to a direct
+// call of the (real HLSL) interpolator function so completion/type-checking work; at real compile this
+// authoring shim is stripped by the parser and the graph builder rewrites the call into a node input.
+#ifndef UE_Interpolator
+#define UE_Interpolator(Name) (Name())
+#endif
 
 // ---------------------------------------------------------------------------
 // Specifier vocabulary (canonical, PascalCase — aligned with UE conventions).

@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 // Shared struct definitions for ShaderLab-generated Custom HLSL nodes.
 // Included by every generated UMaterialExpressionCustom node via IncludeFilePaths.
 

@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #pragma once
 
@@ -35,4 +35,17 @@ public:
 	 * at shader compile. Does NOT trigger compilation (the caller decides when).
 	 */
 	static void BuildPoisonInto(UMaterial& Material, const TArray<FString>& Diagnostics, const FString& SrcPath);
+
+	/**
+	 * Virtual shader root under which per-shader generated local-code headers live
+	 * (e.g. "/UShaderLabGen"). The editor module maps it to GetGeneratedShaderDir() at startup.
+	 */
+	static const TCHAR* GetGeneratedVirtualRoot();
+
+	/**
+	 * Absolute disk directory backing GetGeneratedVirtualRoot(): the plugin's
+	 * `Intermediate/ShaderLabGen`. A build-time artifact only (never staged into a pak); the cooked
+	 * runtime never builds graphs and skips the mapping. Empty string if the plugin can't be found.
+	 */
+	static FString GetGeneratedShaderDir();
 };

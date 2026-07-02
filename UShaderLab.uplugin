@@ -5,7 +5,7 @@
 	"FriendlyName": "UShaderLab",
 	"Description": "Unity-ShaderLab-like text DSL that builds in-memory Substrate materials.",
 	"Category": "Rendering",
-	"CreatedBy": "FlecsProj",
+	"CreatedBy": "UShaderLab",
 	"CreatedByURL": "",
 	"DocsURL": "",
 	"MarketplaceURL": "",

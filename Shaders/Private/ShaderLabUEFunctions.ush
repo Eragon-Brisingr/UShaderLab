@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Aggregator for the ShaderLab `UE_` HLSL library functions. This header only includes the per-category
 // implementation files under UEFunctions/. It is auto-included into every generated Custom node (so the

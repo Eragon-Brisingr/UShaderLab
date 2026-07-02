@@ -1,9 +1,11 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #include "ShaderLabMaterialRegistry.h"
 
 #include "Materials/Material.h"
 #include "Misc/Paths.h"
+#include "ShaderCore.h"
+#include "ShaderLabMaterialAssetUserData.h"
 #include "ShaderLabModel.h"
 #include "Serialization/AsyncLoadingEvents.h"
 #include "UObject/Package.h"
@@ -55,6 +57,40 @@ FString FShaderLabMaterialRegistry::MakeObjectPath(const FString& ShaderName)
 	return FString::Printf(TEXT("%s.%s"), GShaderLabPackageName, *MakeObjectName(ShaderName).ToString());
 }
 
+FString FShaderLabMaterialRegistry::MakeVirtualShaderPath(const FString& AbsoluteSourcePath)
+{
+	FString Full = FPaths::ConvertRelativePathToFull(AbsoluteSourcePath);
+	Full.ReplaceInline(TEXT("\\"), TEXT("/"));
+
+	// Reverse the registered shader-source mappings (/Project, /Plugin/<AnyPlugin>, /Engine, ...) —
+	// generic, so any plugin that authors `.usl` under a mapped Shaders root gets a stable virtual path,
+	// with no hardcoded plugin name. Pick the longest matching real dir (most specific root); on a tie,
+	// the lexicographically smaller virtual key for determinism. The mappings are editor/cook-populated;
+	// at cooked runtime the map is empty and the ShaderLabPath is unused, so the absolute-path fallback is fine.
+	FString BestVirtual;
+	FString BestKey;
+	int32 BestRealLen = -1;
+	for (const TPair<FString, FString>& Mapping : AllShaderSourceDirectoryMappings())
+	{
+		FString Real = FPaths::ConvertRelativePathToFull(Mapping.Value);
+		Real.ReplaceInline(TEXT("\\"), TEXT("/"));
+		if (!Full.StartsWith(Real + TEXT("/"), ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+		const bool bBetter = (Real.Len() > BestRealLen)
+			|| (Real.Len() == BestRealLen && Mapping.Key < BestKey);
+		if (bBetter)
+		{
+			BestRealLen = Real.Len();
+			BestKey = Mapping.Key;
+			// Full.RightChop(Real.Len()) begins with '/', so the result is "<Key>/<rel>".
+			BestVirtual = Mapping.Key + Full.RightChop(Real.Len());
+		}
+	}
+	return (BestRealLen >= 0) ? BestVirtual : Full;
+}
+
 UMaterial* FShaderLabMaterialRegistry::FindMaterial(const FString& ShaderName) const
 {
 	if (!Package)
@@ -95,6 +131,18 @@ UMaterial* FShaderLabMaterialRegistry::RegisterFromModel(const FShaderLabModel& 
 	}
 
 	RegisteredModels.FindOrAdd(ObjName) = Model;
+
+	// Tag the base material with the source `.usl` virtual path (stable across machines). MICs derive
+	// their `ShaderLabPath` asset-registry tag from this; the editor resolves it back to disk (VSCode button).
+	{
+		UShaderLabMaterialAssetUserData* UserData = Material->GetAssetUserData<UShaderLabMaterialAssetUserData>();
+		if (!UserData)
+		{
+			UserData = NewObject<UShaderLabMaterialAssetUserData>(Material);
+			Material->AddAssetUserData(UserData);
+		}
+		UserData->ShaderLabPath = MakeVirtualShaderPath(Model.SourceFilePath);
+	}
 
 	// Register with the loading system so imports to "/Script/UShaderLab.<ObjName>" from other
 	// packages resolve to this in-memory object — required for cooked builds, where the linker

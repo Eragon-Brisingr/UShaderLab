@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #pragma once
 
@@ -35,6 +35,14 @@ public:
 
 	/** Full object path, e.g. "/Script/UShaderLab.ShaderLab_RustyMetal". */
 	static FString MakeObjectPath(const FString& ShaderName);
+
+	/**
+	 * Convert an absolute `.usl` disk path to the stable DSL virtual shader path (e.g.
+	 * "/Project/Examples/Basic.usl" or "/Plugin/ShaderLab/..."). Runtime-safe (uses the project/plugin
+	 * `Shaders` root convention, not the editor-only shader mappings). Returns the forward-slashed
+	 * absolute path unchanged if it is under no known root.
+	 */
+	static FString MakeVirtualShaderPath(const FString& AbsoluteSourcePath);
 
 	/** Find an already-created base material by shader name (nullptr if absent). */
 	UMaterial* FindMaterial(const FString& ShaderName) const;

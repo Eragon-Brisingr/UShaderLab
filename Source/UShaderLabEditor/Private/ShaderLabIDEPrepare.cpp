@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // `ShaderLab.IDE.Prepare` console command — generates the IDE authoring assets so a `.usl` file
 // (which is plain HLSL plus SL_* annotation macros) gets full member/function/include completion

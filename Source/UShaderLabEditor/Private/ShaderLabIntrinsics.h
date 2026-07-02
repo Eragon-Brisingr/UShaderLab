@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 //
 // Internal shared helpers + per-category registration entry points for the builtin `UE_` intrinsics.
 // Registration is split by category (mesh/view/object/instancing/time/particle/decal/atmosphere) into

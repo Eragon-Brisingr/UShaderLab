@@ -1,4 +1,4 @@
-// Copyright FlecsProj. All Rights Reserved.
+// Copyright UShaderLab. All Rights Reserved.
 
 #include "ShaderLabParser.h"
 
@@ -909,6 +909,173 @@ namespace
 		Model.Values.Add(MoveTemp(Value));
 	}
 
+	/** True if `Type` is a legal Vertex Interpolator return type (mapped to a float1..4 interpolant). */
+	bool IsInterpolatorReturnType(const FString& Type)
+	{
+		return Type == TEXT("float") || Type == TEXT("float2") || Type == TEXT("float3") || Type == TEXT("float4");
+	}
+
+	/**
+	 * SL_INTERPOLATOR() floatN <Name>() { return <vertex-frequency HLSL>; }
+	 * A value computed at vertex frequency and interpolated to the pixel shader; read via
+	 * `UE_Interpolator(Name)`. Mirrors ParseValue but records the (validated) float return type.
+	 */
+	void ParseInterpolator(FScanner& S, FShaderLabModel& Model)
+	{
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored)) // SL_INTERPOLATOR()
+		{
+			return;
+		}
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+
+		FString RetType;
+		if (!S.ReadIdentifier(RetType))
+		{
+			S.Error(TEXT("Expected a function declaration after SL_INTERPOLATOR"));
+			return;
+		}
+		if (!IsInterpolatorReturnType(RetType))
+		{
+			S.Error(FString::Printf(TEXT("SL_INTERPOLATOR return type must be float/float2/float3/float4, got '%s'"), *RetType), DeclLine, DeclCol);
+			return;
+		}
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!S.ReadIdentifier(Name))
+		{
+			S.Error(TEXT("Expected an interpolator name"));
+			return;
+		}
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SigInner))
+		{
+			return;
+		}
+		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Body, &BodyLine))
+		{
+			return;
+		}
+		const FName IName(*Name);
+		if (Model.Interpolators.ContainsByPredicate([&IName](const FShaderLabInterpolator& E) { return E.Name == IName; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate interpolator name '%s'"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		FShaderLabInterpolator Interp;
+		Interp.Name = IName;
+		Interp.ReturnType = RetType;
+		Interp.Body = MoveTemp(Body);
+		Interp.BodyLine = BodyLine;
+		Model.Interpolators.Add(MoveTemp(Interp));
+	}
+
+	/** Capture the current physical line verbatim as a free-code chunk (non-#include preprocessor lines). */
+	void CaptureLocalLine(FScanner& S, FShaderLabModel& Model)
+	{
+		const int32 StartLine = S.Line;
+		FString Text;
+		// Honor backslash line-continuations so a multi-line `#define` is captured whole.
+		while (!S.IsEnd())
+		{
+			bool bContinued = false;
+			while (!S.IsEnd() && S.Peek() != TEXT('\n'))
+			{
+				const TCHAR C = S.Advance();
+				Text.AppendChar(C);
+				bContinued = (C == TEXT('\\'));
+			}
+			if (bContinued && !S.IsEnd())
+			{
+				Text.AppendChar(S.Advance()); // consume '\n' and keep going onto the continued line
+				continue;
+			}
+			break;
+		}
+		FShaderLabLocalCode LC;
+		LC.Text = Text.TrimEnd();
+		LC.Line = StartLine;
+		Model.LocalCode.Add(MoveTemp(LC));
+	}
+
+	/**
+	 * Capture one free top-level HLSL declaration verbatim (function / struct / global / prototype /
+	 * typedef) as a local-code chunk. Reads the signature up to a depth-0 '{' (then the balanced body
+	 * plus an optional trailing ';') or a depth-0 ';'. Comment/string/char literals are skipped so a
+	 * '{'/';' inside them does not terminate early. Returns false (with an error) if unterminated.
+	 */
+	bool CaptureLocalDeclaration(FScanner& S, FShaderLabModel& Model)
+	{
+		const int32 StartLine = S.Line;
+		FString Sig;
+		int32 Paren = 0, Bracket = 0;
+		bool bBrace = false, bSemicolon = false;
+
+		while (!S.IsEnd())
+		{
+			const TCHAR C = S.Peek();
+			if (C == TEXT('/') && S.Peek(1) == TEXT('/'))
+			{
+				while (!S.IsEnd() && S.Peek() != TEXT('\n')) { Sig.AppendChar(S.Advance()); }
+				continue;
+			}
+			if (C == TEXT('/') && S.Peek(1) == TEXT('*'))
+			{
+				Sig.AppendChar(S.Advance());
+				Sig.AppendChar(S.Advance());
+				while (!S.IsEnd() && !(S.Peek() == TEXT('*') && S.Peek(1) == TEXT('/'))) { Sig.AppendChar(S.Advance()); }
+				if (!S.IsEnd()) { Sig.AppendChar(S.Advance()); Sig.AppendChar(S.Advance()); }
+				continue;
+			}
+			if (C == TEXT('"') || C == TEXT('\''))
+			{
+				const TCHAR Quote = C;
+				Sig.AppendChar(S.Advance());
+				while (!S.IsEnd() && S.Peek() != Quote)
+				{
+					const TCHAR Ch = S.Advance();
+					Sig.AppendChar(Ch);
+					if (Ch == TEXT('\\') && !S.IsEnd()) { Sig.AppendChar(S.Advance()); }
+				}
+				if (!S.IsEnd()) { Sig.AppendChar(S.Advance()); }
+				continue;
+			}
+			if (C == TEXT('(')) { ++Paren; Sig.AppendChar(S.Advance()); continue; }
+			if (C == TEXT(')')) { --Paren; Sig.AppendChar(S.Advance()); continue; }
+			if (C == TEXT('[')) { ++Bracket; Sig.AppendChar(S.Advance()); continue; }
+			if (C == TEXT(']')) { --Bracket; Sig.AppendChar(S.Advance()); continue; }
+			if (Paren == 0 && Bracket == 0 && C == TEXT('{')) { bBrace = true; break; }
+			if (Paren == 0 && Bracket == 0 && C == TEXT(';')) { Sig.AppendChar(S.Advance()); bSemicolon = true; break; }
+			Sig.AppendChar(S.Advance());
+		}
+
+		FString Text = MoveTemp(Sig);
+		if (bBrace)
+		{
+			// Position is at the '{'. Capture the balanced body verbatim and any trailing ';'.
+			FString Inner;
+			if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Inner))
+			{
+				return false;
+			}
+			Text += TEXT("{");
+			Text += Inner;
+			Text += TEXT("}");
+			if (S.Match(TEXT(';'))) { Text += TEXT(";"); }
+		}
+		else if (!bSemicolon)
+		{
+			S.Error(TEXT("Unterminated top-level HLSL declaration (expected '{' or ';')"), StartLine);
+			return false;
+		}
+
+		FShaderLabLocalCode LC;
+		LC.Text = MoveTemp(Text);
+		LC.Line = StartLine;
+		Model.LocalCode.Add(MoveTemp(LC));
+		return true;
+	}
+
 	/** Parse a scalar mix factor: a float literal, or a name (Value block / Scalar property, resolved later). */
 	bool ParseTopoFactor(FScanner& S, FShaderLabFactor& Out)
 	{
@@ -1060,10 +1227,12 @@ bool FShaderLabParser::Parse(
 			break; // End of file: all constructs parsed.
 		}
 
-		// Top-level preprocessor lines: `#include "..."` feeds Model.Includes; everything else
-		// (`#pragma`, stray `#define`, etc.) is non-DSL and skipped.
+		// Top-level preprocessor lines: `#include "..."` feeds Model.Includes; every other preprocessor
+		// line (`#pragma`, `#define`, `#if`, ...) is free HLSL captured verbatim into LocalCode.
 		if (S.Peek() == TEXT('#'))
 		{
+			const TCHAR* Save = S.Ptr;
+			const int32 SaveLine = S.Line, SaveCol = S.Column;
 			S.Advance(); // '#'
 			FString Directive;
 			if (S.ReadIdentifier(Directive) && Directive == TEXT("include"))
@@ -1072,11 +1241,15 @@ bool FShaderLabParser::Parse(
 			}
 			else
 			{
-				S.SkipToEndOfLine();
+				// Rewind to the '#' and capture the whole preprocessor line as local code.
+				S.Ptr = Save; S.Line = SaveLine; S.Column = SaveCol;
+				CaptureLocalLine(S, OutModel);
 			}
 			continue;
 		}
 
+		const TCHAR* DeclSave = S.Ptr;
+		const int32 DeclSaveLine = S.Line, DeclSaveCol = S.Column;
 		FString Token;
 		if (!S.ReadIdentifier(Token))
 		{
@@ -1104,6 +1277,10 @@ bool FShaderLabParser::Parse(
 		{
 			ParseValue(S, OutModel);
 		}
+		else if (Token == TEXT("SL_INTERPOLATOR"))
+		{
+			ParseInterpolator(S, OutModel);
+		}
 		else if (Token == TEXT("SL_FRONTMATERIAL"))
 		{
 			ParseFrontMaterial(S, OutModel);
@@ -1118,8 +1295,14 @@ bool FShaderLabParser::Parse(
 		}
 		else
 		{
-			S.Error(FString::Printf(TEXT("Unexpected token '%s' (expected a SL_ macro or #include)"), *Token));
-			return false;
+			// Not a ShaderLab macro: a free top-level HLSL declaration (helper function / struct /
+			// global / prototype). Rewind to its first token and capture it verbatim into LocalCode;
+			// the graph builder emits these at file scope in a generated .gen.ush included by every node.
+			S.Ptr = DeclSave; S.Line = DeclSaveLine; S.Column = DeclSaveCol;
+			if (!CaptureLocalDeclaration(S, OutModel))
+			{
+				return false;
+			}
 		}
 	}
 
