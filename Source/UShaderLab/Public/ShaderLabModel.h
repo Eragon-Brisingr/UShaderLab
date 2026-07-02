@@ -124,6 +124,39 @@ struct USHADERLAB_API FShaderLabLocalCode
 	int32 Line = 0;
 };
 
+/**
+ * A `SL_FUNCTION() <ret> <Name>(<params>){...}` block in a `.uslfunc` function library. A library
+ * function is reusable HLSL that may use `UE_` intrinsics, reference the library's own properties, and
+ * call other library functions. The graph builder emits it (rewritten to take the referenced
+ * properties/intrinsics as trailing parameters) and injects the matching context at each call site.
+ */
+struct USHADERLAB_API FShaderLabFunction
+{
+	FName Name;
+	/** HLSL return type verbatim ("float3", "void", ...). */
+	FString ReturnType;
+	/** Author-declared parameters verbatim (the text inside the signature `(...)`). */
+	FString SignatureInner;
+	FString Body;
+	int32 BodyLine = 0;
+};
+
+/**
+ * A `#include "<path>.uslfunc"` import of a function library, optionally annotated by a preceding
+ * `SL_IMPORT(Namespace = "...")` marker. Importing a library promotes its properties onto the consuming
+ * material and makes its functions callable. Namespacing decouples the promoted material-parameter name
+ * (identity/merge key) from the in-HLSL identifier, so same-named properties across libraries stay
+ * distinct. Present in both shaders and libraries (libraries may import other libraries).
+ */
+struct USHADERLAB_API FShaderLabImport
+{
+	/** Virtual path as written, e.g. "/Project/Lib/DetailLib.uslfunc". */
+	FString Path;
+	/** From `SL_IMPORT(Namespace = "...")`; empty means merge promoted properties by bare name. */
+	FString Namespace;
+	int32 Line = 0;
+};
+
 /** Substrate topology operators (short DSL aliases mapping to engine Substrate expression nodes). */
 enum class EShaderLabOp : uint8
 {
@@ -196,6 +229,24 @@ struct USHADERLAB_API FShaderLabModel
 	TArray<FShaderLabProperty> Properties;
 	TArray<FString> Includes;
 
+	/**
+	 * `.uslfunc` function-library imports (`#include "...uslfunc"`, optionally annotated by SL_IMPORT).
+	 * Present in both shaders and libraries. Resolved (transitively) by the editor graph builder, which
+	 * promotes each library's properties and emits its functions; the cooked runtime ignores them (the
+	 * MIC's baked shader map already carries the promoted parameters).
+	 */
+	TArray<FShaderLabImport> Imports;
+
+	/**
+	 * True when this model was parsed from a `.uslfunc`: it is a reusable function library, NOT a renderable
+	 * shader. It has no pixel/vertex entry and no base material is created for it; only its Properties,
+	 * Functions, Includes, Imports and LocalCode are meaningful.
+	 */
+	bool bIsFunctionLibrary = false;
+
+	/** Reusable functions (only in a `.uslfunc` library). */
+	TArray<FShaderLabFunction> Functions;
+
 	// Pixel stage. Either a single `Surface(...)` (sugar: one anonymous slab straight to FrontMaterial),
 	// OR one-or-more named `Slab` blocks + a `FrontMaterial = <topology>` expression. The two are
 	// mutually exclusive (enforced by the parser).
@@ -234,6 +285,9 @@ struct USHADERLAB_API FShaderLabModel
 
 	/** Find an interpolator by name (nullptr if absent). */
 	const FShaderLabInterpolator* FindInterpolator(FName InName) const;
+
+	/** Find a library function by name (nullptr if absent). */
+	const FShaderLabFunction* FindFunction(FName InName) const;
 
 	/** True if any property is a StaticBool (drives shader-map permutation count). */
 	bool HasStaticSwitches() const;

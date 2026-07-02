@@ -30,7 +30,16 @@ TArray<FString> FShaderLabDiscovery::FindShaderLabFiles()
 		{
 			TArray<FString> Found;
 			IFileManager::Get().FindFilesRecursive(Found, *Root, TEXT("*.usl"), true, false, false);
-			Files.Append(Found);
+			for (const FString& File : Found)
+			{
+				// A `.usl` is a renderable shader (registered as a base material); a `.uslfunc` is a function
+				// library (imported by shaders, never a base material). The Windows `*.usl` wildcard also
+				// matches `*.uslfunc` via legacy short-name behavior, so filter by exact extension here.
+				if (FPaths::GetExtension(File).Equals(TEXT("usl"), ESearchCase::IgnoreCase))
+				{
+					Files.Add(File);
+				}
+			}
 		}
 	}
 	return Files;

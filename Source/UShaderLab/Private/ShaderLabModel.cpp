@@ -12,6 +12,11 @@ const FShaderLabInterpolator* FShaderLabModel::FindInterpolator(FName InName) co
 	return Interpolators.FindByPredicate([InName](const FShaderLabInterpolator& I) { return I.Name == InName; });
 }
 
+const FShaderLabFunction* FShaderLabModel::FindFunction(FName InName) const
+{
+	return Functions.FindByPredicate([InName](const FShaderLabFunction& F) { return F.Name == InName; });
+}
+
 bool FShaderLabModel::HasStaticSwitches() const
 {
 	return Properties.ContainsByPredicate(

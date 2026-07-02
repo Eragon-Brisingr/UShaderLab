@@ -786,20 +786,130 @@ namespace
 		Model.Properties.Add(MoveTemp(Prop));
 	}
 
-	void ParseInclude(FScanner& S, FShaderLabModel& Model)
+	/**
+	 * At a '#include' directive ('#'+'include' already consumed). A `.uslfunc` path (or any include
+	 * annotated by a preceding SL_IMPORT) is recorded as a function-library import; other quoted paths are
+	 * real `.ush` library dependencies. bIsImport carries an explicit SL_IMPORT annotation (with Namespace).
+	 */
+	void ParseInclude(FScanner& S, FShaderLabModel& Model, bool bIsImport, const FString& Namespace, int32 ImportLine)
 	{
-		// At a '#include' directive; '#' already consumed, 'include' identifier already read.
 		FString Path;
 		if (!S.ReadString(Path))
 		{
+			if (bIsImport)
+			{
+				S.Error(TEXT("SL_IMPORT must annotate a `#include \"...uslfunc\"` directive"));
+				return;
+			}
 			// Tolerate angle-bracket includes by skipping the line; ShaderLab uses quoted virtual paths.
 			S.SkipToEndOfLine();
 			return;
 		}
+
+		const bool bUslFunc = Path.EndsWith(TEXT(".uslfunc"), ESearchCase::IgnoreCase);
+		if (bIsImport || bUslFunc)
+		{
+			if (!bUslFunc)
+			{
+				S.Error(FString::Printf(TEXT("SL_IMPORT expects a `.uslfunc` library path, got '%s'"), *Path));
+				return;
+			}
+			FShaderLabImport Import;
+			Import.Path = Path;
+			Import.Namespace = Namespace;
+			Import.Line = ImportLine > 0 ? ImportLine : S.Line;
+			Model.Imports.Add(MoveTemp(Import));
+			return;
+		}
+
 		if (!IsAuthoringShimInclude(Path))
 		{
 			Model.Includes.Add(Path);
 		}
+	}
+
+	/** Parse `SL_IMPORT( [Namespace = "..."] )` options; fills OutNamespace. Returns false on error. */
+	bool ParseImport(FScanner& S, FString& OutNamespace)
+	{
+		const int32 SpecLine = S.Line, SpecCol = S.Column;
+		FString Inner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
+		{
+			return false;
+		}
+		for (const FString& StmtRaw : SplitTopLevel(Inner, TEXT(',')))
+		{
+			const FString Stmt = StmtRaw.TrimStartAndEnd();
+			if (Stmt.IsEmpty())
+			{
+				continue;
+			}
+			FString Key, Value;
+			if (!Stmt.Split(TEXT("="), &Key, &Value))
+			{
+				S.Error(FString::Printf(TEXT("Malformed SL_IMPORT option '%s' (expected Key = Value)"), *Stmt), SpecLine, SpecCol);
+				return false;
+			}
+			Key = Key.TrimStartAndEnd();
+			Value = Value.TrimStartAndEnd().TrimQuotes();
+			if (Key == TEXT("Namespace"))
+			{
+				OutNamespace = Value;
+			}
+			else
+			{
+				S.Error(FString::Printf(TEXT("Unknown SL_IMPORT option '%s'"), *Key), SpecLine, SpecCol);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** SL_FUNCTION() <ret> <Name>(<params>) { <body> } — a reusable library function (`.uslfunc` only). */
+	void ParseFunction(FScanner& S, FShaderLabModel& Model)
+	{
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored)) // SL_FUNCTION()
+		{
+			return;
+		}
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+
+		FString RetType;
+		if (!S.ReadIdentifier(RetType))
+		{
+			S.Error(TEXT("Expected a function declaration after SL_FUNCTION"));
+			return;
+		}
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!S.ReadIdentifier(Name))
+		{
+			S.Error(TEXT("Expected a function name"));
+			return;
+		}
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SigInner))
+		{
+			return;
+		}
+		if (!S.ReadBalanced(TEXT('{'), TEXT('}'), Body, &BodyLine))
+		{
+			return;
+		}
+		const FName FnName(*Name);
+		if (Model.Functions.ContainsByPredicate([&FnName](const FShaderLabFunction& E) { return E.Name == FnName; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate function name '%s'"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		FShaderLabFunction Fn;
+		Fn.Name = FnName;
+		Fn.ReturnType = RetType;
+		Fn.SignatureInner = MoveTemp(SigInner);
+		Fn.Body = MoveTemp(Body);
+		Fn.BodyLine = BodyLine;
+		Model.Functions.Add(MoveTemp(Fn));
 	}
 
 	void ParseEntry(FScanner& S, FShaderLabModel& Model, const FString& Marker)
@@ -1216,8 +1326,17 @@ bool FShaderLabParser::Parse(
 	// Identity + display name come from the file name (e.g. "Basic.usl" -> "Basic"); the file IS the
 	// shader. Annotated-HLSL constructs are parsed flat to EOF in any order.
 	OutModel.ShaderName = FPaths::GetBaseFilename(SourceName);
+	// A `.uslfunc` is a reusable function library (no pixel/vertex entry, no base material); a `.usl` is a
+	// renderable shader. The extension is the single source of truth for which constructs are legal.
+	OutModel.bIsFunctionLibrary = FPaths::GetExtension(SourceName).Equals(TEXT("uslfunc"), ESearchCase::IgnoreCase);
+	const TCHAR* const FileKind = OutModel.bIsFunctionLibrary ? TEXT("function library") : TEXT("shader");
 
 	FScanner S(Source, OutErrors);
+
+	// A pending `SL_IMPORT(...)` annotation must be consumed by the very next `#include "...uslfunc"`.
+	bool bPendingImport = false;
+	FString PendingImportNamespace;
+	int32 PendingImportLine = 0;
 
 	while (!S.bFailed)
 	{
@@ -1227,8 +1346,16 @@ bool FShaderLabParser::Parse(
 			break; // End of file: all constructs parsed.
 		}
 
-		// Top-level preprocessor lines: `#include "..."` feeds Model.Includes; every other preprocessor
-		// line (`#pragma`, `#define`, `#if`, ...) is free HLSL captured verbatim into LocalCode.
+		// Contract: SL_IMPORT annotates exactly the next `#include`. Anything else after it is an error.
+		if (bPendingImport && S.Peek() != TEXT('#'))
+		{
+			S.Error(TEXT("SL_IMPORT must be immediately followed by a `#include \"...uslfunc\"` directive"));
+			return false;
+		}
+
+		// Top-level preprocessor lines: `#include "..."` feeds Model.Includes (or Model.Imports for a
+		// `.uslfunc` / SL_IMPORT-annotated include); every other preprocessor line (`#pragma`, `#define`,
+		// `#if`, ...) is free HLSL captured verbatim into LocalCode.
 		if (S.Peek() == TEXT('#'))
 		{
 			const TCHAR* Save = S.Ptr;
@@ -1237,7 +1364,15 @@ bool FShaderLabParser::Parse(
 			FString Directive;
 			if (S.ReadIdentifier(Directive) && Directive == TEXT("include"))
 			{
-				ParseInclude(S, OutModel);
+				ParseInclude(S, OutModel, bPendingImport, PendingImportNamespace, PendingImportLine);
+				bPendingImport = false;
+				PendingImportNamespace.Reset();
+				PendingImportLine = 0;
+			}
+			else if (bPendingImport)
+			{
+				S.Error(TEXT("SL_IMPORT must be immediately followed by a `#include \"...uslfunc\"` directive"));
+				return false;
 			}
 			else
 			{
@@ -1257,8 +1392,41 @@ bool FShaderLabParser::Parse(
 			return false;
 		}
 
-		if (Token == TEXT("SL_SETTINGS"))
+		// Constructs that only make sense in a renderable shader (a library has no material to render).
+		auto RejectInLibrary = [&](const TCHAR* What) -> bool
 		{
+			if (OutModel.bIsFunctionLibrary)
+			{
+				S.Error(FString::Printf(TEXT("%s is not allowed in a %s"), What, FileKind), DeclSaveLine, DeclSaveCol);
+				return true;
+			}
+			return false;
+		};
+
+		if (Token == TEXT("SL_IMPORT"))
+		{
+			const int32 ImportLine = DeclSaveLine;
+			FString Ns;
+			if (!ParseImport(S, Ns))
+			{
+				return false;
+			}
+			bPendingImport = true;
+			PendingImportNamespace = MoveTemp(Ns);
+			PendingImportLine = ImportLine;
+		}
+		else if (Token == TEXT("SL_FUNCTION"))
+		{
+			if (!OutModel.bIsFunctionLibrary)
+			{
+				S.Error(TEXT("SL_FUNCTION is only allowed in a `.uslfunc` function library"), DeclSaveLine, DeclSaveCol);
+				return false;
+			}
+			ParseFunction(S, OutModel);
+		}
+		else if (Token == TEXT("SL_SETTINGS"))
+		{
+			if (RejectInLibrary(TEXT("SL_SETTINGS"))) { return false; }
 			ParseSettings(S, OutModel);
 		}
 		else if (Token == TEXT("SL_PROPERTY"))
@@ -1267,30 +1435,37 @@ bool FShaderLabParser::Parse(
 		}
 		else if (Token == TEXT("SL_SURFACE") || Token == TEXT("SL_POSTPROCESS") || Token == TEXT("SL_UI") || Token == TEXT("SL_VERTEX"))
 		{
+			if (RejectInLibrary(TEXT("A pixel/vertex entry"))) { return false; }
 			ParseEntry(S, OutModel, Token);
 		}
 		else if (Token == TEXT("SL_SLAB"))
 		{
+			if (RejectInLibrary(TEXT("SL_SLAB"))) { return false; }
 			ParseSlab(S, OutModel);
 		}
 		else if (Token == TEXT("SL_VALUE"))
 		{
+			if (RejectInLibrary(TEXT("SL_VALUE"))) { return false; }
 			ParseValue(S, OutModel);
 		}
 		else if (Token == TEXT("SL_INTERPOLATOR"))
 		{
+			if (RejectInLibrary(TEXT("SL_INTERPOLATOR"))) { return false; }
 			ParseInterpolator(S, OutModel);
 		}
 		else if (Token == TEXT("SL_FRONTMATERIAL"))
 		{
+			if (RejectInLibrary(TEXT("SL_FRONTMATERIAL"))) { return false; }
 			ParseFrontMaterial(S, OutModel);
 		}
 		else if (Token == TEXT("SL_OPACITY"))
 		{
+			if (RejectInLibrary(TEXT("SL_OPACITY"))) { return false; }
 			ParseMaterialOutput(S, OutModel.OpacityValueName, TEXT("SL_OPACITY"));
 		}
 		else if (Token == TEXT("SL_OPACITY_MASK"))
 		{
+			if (RejectInLibrary(TEXT("SL_OPACITY_MASK"))) { return false; }
 			ParseMaterialOutput(S, OutModel.OpacityMaskValueName, TEXT("SL_OPACITY_MASK"));
 		}
 		else
@@ -1309,6 +1484,19 @@ bool FShaderLabParser::Parse(
 	if (S.bFailed)
 	{
 		return false;
+	}
+
+	if (bPendingImport)
+	{
+		S.Error(TEXT("SL_IMPORT at end of file has no `#include \"...uslfunc\"` to annotate"));
+		return false;
+	}
+
+	// A function library has no pixel/vertex stage: skip all entry-point validation. Its Properties,
+	// Functions, Includes, Imports and LocalCode are the whole payload.
+	if (OutModel.bIsFunctionLibrary)
+	{
+		return true;
 	}
 
 	// Pixel stage: exactly one of { single Surface } or { named Slabs + FrontMaterial }.

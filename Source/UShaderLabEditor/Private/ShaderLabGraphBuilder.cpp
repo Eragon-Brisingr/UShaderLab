@@ -21,6 +21,7 @@
 #include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "MaterialExpressionShaderLabParameterAnchor.h"
 #include "ShaderLabIntrinsicRegistry.h"
+#include "ShaderLabImportResolver.h"
 #include "ShaderLabRuntimeBuilder.h"
 #include "UObject/Class.h"
 #include "ShaderLabSettingsApplier.h"
@@ -107,6 +108,32 @@ namespace ShaderLabGraph
 		FString Full = FPaths::ConvertRelativePathToFull(SourceFilePath);
 		Full.ReplaceInline(TEXT("\\"), TEXT("/"));
 		return Full;
+	}
+
+	/**
+	 * Resolve a virtual shader path ("/Project/Lib/X.uslfunc", "/Plugin/ShaderLab/...", "/Engine/...") to an
+	 * absolute disk path via the editor's registered shader-source directory mappings (longest-prefix match).
+	 * Returns false if no mapping root contains the path. Used to load `.uslfunc` imports off disk.
+	 */
+	static bool ResolveVirtualShaderFile(const FString& VirtualPath, FString& OutDiskPath)
+	{
+		FString Best, BestDir;
+		for (const TPair<FString, FString>& Pair : AllShaderSourceDirectoryMappings())
+		{
+			if ((VirtualPath.StartsWith(Pair.Key + TEXT("/")) || VirtualPath == Pair.Key) && Pair.Key.Len() > Best.Len())
+			{
+				Best = Pair.Key;
+				BestDir = Pair.Value;
+			}
+		}
+		if (Best.IsEmpty())
+		{
+			return false;
+		}
+		FString Rest = VirtualPath.Mid(Best.Len());
+		Rest.RemoveFromStart(TEXT("/"));
+		OutDiskPath = FPaths::Combine(BestDir, Rest);
+		return true;
 	}
 
 	/**
@@ -484,12 +511,596 @@ namespace ShaderLabGraph
 		return bOk;
 	}
 
+	// =====================================================================================================
+	// Function-library emission (`.uslfunc` imports).
+	//
+	// A library function is reusable HLSL that may use `UE_` intrinsics, its library's promoted properties,
+	// and other library functions. Custom nodes are opaque HLSL blocks — a node-local value can't be wired
+	// out to another node — so we can't turn a library function into a separate graph node. Instead each
+	// function is emitted to the shader's generated `.gen.ush`, REWRITTEN to take the properties/intrinsics
+	// it (transitively) needs as trailing parameters, and every call site (in a body or in another function)
+	// is rewritten to pass those. The consuming Custom node wires the matching parameter/intrinsic nodes as
+	// node-local inputs so they are available to pass in. Everything downstream works in the promoted-name
+	// space produced by the resolver.
+	// =====================================================================================================
+
+	/** One `UE_Name(args)` intrinsic use pulled out of a function body. */
+	struct FIntrinsicUse
+	{
+		FString Name;
+		FString ArgsRaw;
+		FString ArgSig; // identifier-safe signature of ArgsRaw (matches EmitIntrinsics' naming)
+	};
+
+	/** The Custom-node input / function-parameter variable name for an intrinsic use. */
+	static FString MakeIntrinsicVar(const FString& Name, const FString& ArgSig)
+	{
+		return FString(TEXT("SLI_")) + Name + (ArgSig.IsEmpty() ? TEXT("") : (FString(TEXT("_")) + ArgSig));
+	}
+
+	/** Transitive context a library function needs: promoted property names + intrinsic uses (stable order). */
+	struct FFunctionCtx
+	{
+		TArray<FName> ReqProps;
+		TArray<FIntrinsicUse> ReqIntr;
+		int32 State = 0; // 0 = not computed, 1 = computing (recursion guard), 2 = done
+	};
+
+	/** Resolved program + per-function context, computed once per BuildInto. */
+	struct FLibraryEmit
+	{
+		const FShaderLabResolvedProgram* Program = nullptr;
+		TMap<FName, FFunctionCtx> Ctx;
+		bool HasLibraries() const { return Program && Program->Libraries.Num() > 0; }
+	};
+
+	/**
+	 * Create the backing expression node for an intrinsic use (registry lookup + stage/arg validation).
+	 * Mirrors EmitIntrinsics' registry path; used to wire intrinsics that a called library function needs
+	 * but that do not appear literally in the calling body. Returns false + OutError on any violation.
+	 */
+	static bool CreateIntrinsicNode(UMaterial& Material, const FString& Name, const FString& ArgsRaw,
+		EShaderLabIntrinsicFrequency Stage, UMaterialExpression*& OutExpr, int32& OutOutputIndex, FString& OutError)
+	{
+		const FShaderLabIntrinsicRegistry& Registry = FShaderLabIntrinsicRegistry::Get();
+		const FShaderLabIntrinsicDesc* Desc = Registry.Find(FName(*Name));
+		if (!Desc)
+		{
+			OutError = FString::Printf(TEXT("unknown intrinsic 'UE_%s'"), *Name);
+			return false;
+		}
+		if (Desc->Frequency == EShaderLabIntrinsicFrequency::PixelOnly && Stage == EShaderLabIntrinsicFrequency::VertexOnly)
+		{
+			OutError = FString::Printf(TEXT("intrinsic 'UE_%s' is pixel-only and cannot be used in a Vertex body"), *Name);
+			return false;
+		}
+		if (Desc->Frequency == EShaderLabIntrinsicFrequency::VertexOnly && Stage == EShaderLabIntrinsicFrequency::PixelOnly)
+		{
+			OutError = FString::Printf(TEXT("intrinsic 'UE_%s' is vertex-only and cannot be used in a pixel body"), *Name);
+			return false;
+		}
+		const TArray<FString> CallArgs = SplitArgs(ArgsRaw);
+		if (CallArgs.Num() > Desc->Params.Num())
+		{
+			OutError = FString::Printf(TEXT("intrinsic 'UE_%s' takes at most %d argument(s), got %d"), *Name, Desc->Params.Num(), CallArgs.Num());
+			return false;
+		}
+		for (int32 a = 0; a < CallArgs.Num(); ++a)
+		{
+			const FShaderLabIntrinsicParam& P = Desc->Params[a];
+			if (P.Enum)
+			{
+				if (P.Enum->GetValueByNameString(CallArgs[a]) == INDEX_NONE)
+				{
+					OutError = FString::Printf(TEXT("intrinsic 'UE_%s' argument '%s' must be a %s token, got '%s'"), *Name, *P.Name, *P.Enum->GetName(), *CallArgs[a]);
+					return false;
+				}
+			}
+			else if (!IsNumericLiteral(CallArgs[a]))
+			{
+				OutError = FString::Printf(TEXT("intrinsic 'UE_%s' argument '%s' must be a compile-time constant, got '%s'"), *Name, *P.Name, *CallArgs[a]);
+				return false;
+			}
+		}
+		FString MakeError;
+		UMaterialExpression* Expr = Desc->MakeNode(Material, CallArgs, MakeError);
+		if (!Expr)
+		{
+			OutError = FString::Printf(TEXT("intrinsic 'UE_%s': %s"), *Name, MakeError.IsEmpty() ? TEXT("failed to create node") : *MakeError);
+			return false;
+		}
+		OutExpr = Expr;
+		OutOutputIndex = Desc->OutputIndex;
+		return true;
+	}
+
+	/** The HLSL parameter type token for a promoted property (textures also emit a paired sampler). */
+	static void AppendPropParam(const FShaderLabProperty& Prop, TArray<FString>& OutParams)
+	{
+		const FString Name = Prop.Name.ToString();
+		switch (Prop.Type)
+		{
+		case EShaderLabPropertyType::Scalar: OutParams.Add(FString::Printf(TEXT("float %s"), *Name)); break;
+		case EShaderLabPropertyType::Color:  OutParams.Add(FString::Printf(TEXT("float3 %s"), *Name)); break;
+		case EShaderLabPropertyType::Vector: OutParams.Add(FString::Printf(TEXT("float4 %s"), *Name)); break;
+		case EShaderLabPropertyType::Texture2D:
+			OutParams.Add(FString::Printf(TEXT("Texture2D %s"), *Name));
+			OutParams.Add(FString::Printf(TEXT("SamplerState %sSampler"), *Name));
+			break;
+		case EShaderLabPropertyType::TextureCube:
+			OutParams.Add(FString::Printf(TEXT("TextureCube %s"), *Name));
+			OutParams.Add(FString::Printf(TEXT("SamplerState %sSampler"), *Name));
+			break;
+		default: break; // StaticBool never becomes a parameter (reaches bodies via the global #define).
+		}
+	}
+
+	/** The call-site argument(s) for a promoted property (textures pass texture + sampler). */
+	static void AppendPropArg(const FShaderLabProperty& Prop, TArray<FString>& OutArgs)
+	{
+		const FString Name = Prop.Name.ToString();
+		OutArgs.Add(Name);
+		if (Prop.Type == EShaderLabPropertyType::Texture2D || Prop.Type == EShaderLabPropertyType::TextureCube)
+		{
+			OutArgs.Add(Name + TEXT("Sampler"));
+		}
+	}
+
+	/**
+	 * Build the trailing parameter-declaration list (bArgs=false) or call-argument list (bArgs=true) for a
+	 * function context. Iterated in the same stable order for both so params and args line up positionally.
+	 */
+	static FString BuildTrailing(const FFunctionCtx& Ctx, const FShaderLabResolvedProgram& Program, bool bArgs)
+	{
+		TArray<FString> Parts;
+		for (const FName& PropName : Ctx.ReqProps)
+		{
+			const FShaderLabProperty* Prop = Program.Properties.FindByPredicate(
+				[PropName](const FShaderLabProperty& P) { return P.Name == PropName; });
+			if (!Prop)
+			{
+				continue; // Defensive: resolver guarantees membership; skip if somehow absent.
+			}
+			if (bArgs) { AppendPropArg(*Prop, Parts); }
+			else { AppendPropParam(*Prop, Parts); }
+		}
+		for (const FIntrinsicUse& Use : Ctx.ReqIntr)
+		{
+			const FString Var = MakeIntrinsicVar(Use.Name, Use.ArgSig);
+			if (bArgs)
+			{
+				Parts.Add(Var);
+			}
+			else
+			{
+				const FShaderLabIntrinsicDesc* Desc = FShaderLabIntrinsicRegistry::Get().Find(FName(*Use.Name));
+				const FString Type = (Desc && !Desc->ReturnType.IsEmpty()) ? Desc->ReturnType : FString(TEXT("float"));
+				Parts.Add(FString::Printf(TEXT("%s %s"), *Type, *Var));
+			}
+		}
+		return FString::Join(Parts, TEXT(", "));
+	}
+
+	/** True at an identifier start position (previous char is not part of an identifier). */
+	static bool IsIdentBoundary(const FString& B, int32 i)
+	{
+		auto IsIdent = [](TCHAR C) { return FChar::IsAlnum(C) || C == TEXT('_'); };
+		return (i == 0 || !IsIdent(B[i - 1])) && (IsIdent(B[i]) || B[i] == TEXT('_'));
+	}
+
+	/** Index just past an identifier starting at i (assumes IsIdentBoundary(B,i)). */
+	static int32 IdentEnd(const FString& B, int32 i)
+	{
+		auto IsIdent = [](TCHAR C) { return FChar::IsAlnum(C) || C == TEXT('_'); };
+		int32 j = i;
+		while (j < B.Len() && IsIdent(B[j])) { ++j; }
+		return j;
+	}
+
+	/** First non-whitespace index at/after i (B.Len() if none). */
+	static int32 SkipSpace(const FString& B, int32 i)
+	{
+		while (i < B.Len() && FChar::IsWhitespace(B[i])) { ++i; }
+		return i;
+	}
+
+	/** Scan a function body for its DIRECT promoted-property refs, intrinsic uses, and callee names. */
+	static bool ScanDirectRefs(const FString& Body, const FShaderLabResolvedLibrary& OwnerLib,
+		const FShaderLabResolvedProgram& Program, const FString& SrcPath, int32 BodyLine,
+		TSet<FName>& OutProps, TArray<FIntrinsicUse>& OutIntr, TSet<FName>& OutCallees, TArray<FString>& OutErrors)
+	{
+		const FShaderLabIntrinsicRegistry& Registry = FShaderLabIntrinsicRegistry::Get();
+
+		// Promoted properties visible in this library are found by whole-word reference.
+		for (const TPair<FName, FName>& Pair : OwnerLib.PropRewrite)
+		{
+			if (Program.PropertyOwner.Contains(Pair.Value) && ReferencesToken(Body, Pair.Key.ToString()))
+			{
+				OutProps.Add(Pair.Value);
+			}
+		}
+
+		const int32 Len = Body.Len();
+		int32 i = 0;
+		bool bOk = true;
+		while (i < Len)
+		{
+			const TCHAR C = Body[i];
+			// Skip comments and string/char literals so tokens inside them are not treated as code.
+			if (C == TEXT('/') && i + 1 < Len && Body[i + 1] == TEXT('/')) { while (i < Len && Body[i] != TEXT('\n')) { ++i; } continue; }
+			if (C == TEXT('/') && i + 1 < Len && Body[i + 1] == TEXT('*')) { i += 2; while (i + 1 < Len && !(Body[i] == TEXT('*') && Body[i + 1] == TEXT('/'))) { ++i; } i += 2; continue; }
+			if (C == TEXT('"') || C == TEXT('\'')) { const TCHAR Q = C; ++i; while (i < Len && Body[i] != Q) { if (Body[i] == TEXT('\\')) { ++i; } ++i; } ++i; continue; }
+			if (!IsIdentBoundary(Body, i)) { ++i; continue; }
+
+			const int32 e = IdentEnd(Body, i);
+			const FString Ident = Body.Mid(i, e - i);
+			const int32 paren = SkipSpace(Body, e);
+			const bool bCall = (paren < Len && Body[paren] == TEXT('('));
+
+			if (bCall && Ident.StartsWith(TEXT("UE_")))
+			{
+				const FString Name = Ident.Mid(3);
+				if (Name == TEXT("Interpolator"))
+				{
+					OutErrors.Add(FString::Printf(TEXT("%s(%d,1): error: UE_Interpolator cannot be used inside a library function"), *SrcPath, FMath::Max(BodyLine, 1)));
+					bOk = false;
+					i = e;
+					continue;
+				}
+				if (Registry.Find(FName(*Name)))
+				{
+					// Registry intrinsic: read its balanced (...) and record the use (args are literals).
+					int32 depth = 0, m = paren;
+					for (; m < Len; ++m) { if (Body[m] == TEXT('(')) { ++depth; } else if (Body[m] == TEXT(')')) { if (--depth == 0) { break; } } }
+					const FString ArgsRaw = (m < Len) ? Body.Mid(paren + 1, m - (paren + 1)) : FString();
+					const FString ArgSig = MakeArgSig(ArgsRaw);
+					if (!OutIntr.ContainsByPredicate([&](const FIntrinsicUse& U) { return U.Name == Name && U.ArgSig == ArgSig; }))
+					{
+						OutIntr.Add(FIntrinsicUse{ Name, ArgsRaw, ArgSig });
+					}
+					i = (m < Len) ? m + 1 : e;
+					continue;
+				}
+				// Unknown UE_ (an HLSL library helper like UE_Noise): leave it; keep scanning its args.
+				i = e;
+				continue;
+			}
+
+			if (bCall && Program.FunctionOwnerLibrary.Contains(FName(*Ident)))
+			{
+				OutCallees.Add(FName(*Ident));
+			}
+			i = e;
+		}
+		return bOk;
+	}
+
+	/** Compute (memoized) the transitive context of a function; detects recursion (illegal in HLSL). */
+	static bool ComputeFunctionCtx(const FName FuncName, FLibraryEmit& Emit, TArray<FString>& OutErrors)
+	{
+		FFunctionCtx& Ctx = Emit.Ctx.FindOrAdd(FuncName);
+		if (Ctx.State == 2) { return true; }
+		if (Ctx.State == 1)
+		{
+			OutErrors.Add(FString::Printf(TEXT("ShaderLab: recursive library function call involving '%s' (not allowed)"), *FuncName.ToString()));
+			return false;
+		}
+		Ctx.State = 1;
+
+		int32 LibIdx = INDEX_NONE;
+		const FShaderLabFunction* Fn = Emit.Program->FindFunction(FuncName, LibIdx);
+		check(Fn); // caller only asks for known functions
+		const FShaderLabResolvedLibrary& Lib = Emit.Program->Libraries[LibIdx];
+		const FString SrcPath = MakeLineDirectivePath(Lib.Model.SourceFilePath);
+
+		TSet<FName> DirectProps, DirectCallees;
+		TArray<FIntrinsicUse> DirectIntr;
+		if (!ScanDirectRefs(Fn->Body, Lib, *Emit.Program, SrcPath, Fn->BodyLine, DirectProps, DirectIntr, DirectCallees, OutErrors))
+		{
+			return false;
+		}
+
+		TSet<FName> Props = DirectProps;
+		TArray<FIntrinsicUse> Intr = DirectIntr;
+		for (const FName& Callee : DirectCallees)
+		{
+			if (!ComputeFunctionCtx(Callee, Emit, OutErrors))
+			{
+				return false;
+			}
+			// Re-find after potential rehash of the map from recursive FindOrAdd.
+			const FFunctionCtx& CalleeCtx = Emit.Ctx[Callee];
+			for (const FName& P : CalleeCtx.ReqProps) { Props.Add(P); }
+			for (const FIntrinsicUse& U : CalleeCtx.ReqIntr)
+			{
+				if (!Intr.ContainsByPredicate([&](const FIntrinsicUse& X) { return X.Name == U.Name && X.ArgSig == U.ArgSig; }))
+				{
+					Intr.Add(U);
+				}
+			}
+		}
+
+		// Stable deterministic order (params and args must agree across all emission sites).
+		TArray<FName> SortedProps = Props.Array();
+		SortedProps.Sort([](const FName& A, const FName& B) { return A.LexicalLess(B); });
+		Intr.Sort([](const FIntrinsicUse& A, const FIntrinsicUse& B)
+		{
+			return (A.Name + TEXT("|") + A.ArgSig) < (B.Name + TEXT("|") + B.ArgSig);
+		});
+
+		FFunctionCtx& Store = Emit.Ctx.FindOrAdd(FuncName);
+		Store.ReqProps = MoveTemp(SortedProps);
+		Store.ReqIntr = MoveTemp(Intr);
+		Store.State = 2;
+		return true;
+	}
+
+	/**
+	 * Append each library function call's trailing context arguments (the callee's required promoted
+	 * properties + intrinsic variables) just before its closing paren. Used on both rewritten library
+	 * function bodies and consuming shader bodies. Comments and string literals are skipped.
+	 */
+	static FString InjectCalleeArgs(const FString& P1, const FLibraryEmit& Emit)
+	{
+		if (!Emit.HasLibraries())
+		{
+			return P1;
+		}
+		FString Out;
+		Out.Reserve(P1.Len());
+		const int32 L2 = P1.Len();
+		struct FParenInfo { FString Trailing; bool bHasArgs = false; };
+		TArray<FParenInfo> Stack;
+		int32 k = 0;
+		while (k < L2)
+		{
+			const TCHAR C = P1[k];
+			if (C == TEXT('/') && k + 1 < L2 && P1[k + 1] == TEXT('/')) { const int32 s = k; while (k < L2 && P1[k] != TEXT('\n')) { ++k; } Out += P1.Mid(s, k - s); continue; }
+			if (C == TEXT('/') && k + 1 < L2 && P1[k + 1] == TEXT('*')) { const int32 s = k; k += 2; while (k + 1 < L2 && !(P1[k] == TEXT('*') && P1[k + 1] == TEXT('/'))) { ++k; } k = FMath::Min(k + 2, L2); Out += P1.Mid(s, k - s); continue; }
+			if (C == TEXT('"') || C == TEXT('\'')) { const int32 s = k; const TCHAR Q = C; ++k; while (k < L2 && P1[k] != Q) { if (P1[k] == TEXT('\\')) { ++k; } ++k; } ++k; Out += P1.Mid(s, FMath::Min(k, L2) - s); if (Stack.Num()) { Stack.Last().bHasArgs = true; } continue; }
+
+			if (IsIdentBoundary(P1, k))
+			{
+				const int32 e = IdentEnd(P1, k);
+				const FString Ident = P1.Mid(k, e - k);
+				const int32 paren = SkipSpace(P1, e);
+				if (paren < L2 && P1[paren] == TEXT('(') && Emit.Program->FunctionOwnerLibrary.Contains(FName(*Ident)))
+				{
+					Out += P1.Mid(k, (paren + 1) - k); // identifier + spaces + '('
+					FParenInfo Info;
+					Info.Trailing = BuildTrailing(Emit.Ctx[FName(*Ident)], *Emit.Program, /*bArgs*/ true);
+					Stack.Add(Info);
+					if (Stack.Num() > 1) { Stack[Stack.Num() - 2].bHasArgs = true; }
+					k = paren + 1;
+					continue;
+				}
+				if (Stack.Num()) { Stack.Last().bHasArgs = true; }
+				Out += Ident;
+				k = e;
+				continue;
+			}
+
+			if (C == TEXT('('))
+			{
+				Stack.Add(FParenInfo());
+				if (Stack.Num() > 1) { Stack[Stack.Num() - 2].bHasArgs = true; }
+				Out.AppendChar(C);
+				++k;
+				continue;
+			}
+			if (C == TEXT(')'))
+			{
+				FParenInfo Info = Stack.Num() ? Stack.Pop() : FParenInfo();
+				if (!Info.Trailing.IsEmpty())
+				{
+					Out += Info.bHasArgs ? (FString(TEXT(", ")) + Info.Trailing) : Info.Trailing;
+				}
+				Out.AppendChar(C);
+				++k;
+				continue;
+			}
+			if (!FChar::IsWhitespace(C) && Stack.Num()) { Stack.Last().bHasArgs = true; }
+			Out.AppendChar(C);
+			++k;
+		}
+		return Out;
+	}
+
+	/**
+	 * Rewrite a library function body: promoted-property refs and registry-intrinsic calls are renamed
+	 * (to their promoted / SLI variable names), then each call to another library function gets the callee's
+	 * trailing context arguments appended. Comments and string literals are skipped.
+	 */
+	static FString RewriteFunctionBody(const FString& Body, const FShaderLabResolvedLibrary& OwnerLib,
+		const FLibraryEmit& Emit)
+	{
+		const FShaderLabIntrinsicRegistry& Registry = FShaderLabIntrinsicRegistry::Get();
+		const int32 Len = Body.Len();
+
+		// Pass 1: rename properties (bare -> promoted) and registry intrinsics (UE_X(...) -> SLI var).
+		FString P1;
+		P1.Reserve(Len);
+		int32 i = 0;
+		while (i < Len)
+		{
+			const TCHAR C = Body[i];
+			if (C == TEXT('/') && i + 1 < Len && Body[i + 1] == TEXT('/')) { const int32 s = i; while (i < Len && Body[i] != TEXT('\n')) { ++i; } P1 += Body.Mid(s, i - s); continue; }
+			if (C == TEXT('/') && i + 1 < Len && Body[i + 1] == TEXT('*')) { const int32 s = i; i += 2; while (i + 1 < Len && !(Body[i] == TEXT('*') && Body[i + 1] == TEXT('/'))) { ++i; } i = FMath::Min(i + 2, Len); P1 += Body.Mid(s, i - s); continue; }
+			if (C == TEXT('"') || C == TEXT('\'')) { const int32 s = i; const TCHAR Q = C; ++i; while (i < Len && Body[i] != Q) { if (Body[i] == TEXT('\\')) { ++i; } ++i; } ++i; P1 += Body.Mid(s, FMath::Min(i, Len) - s); continue; }
+			if (!IsIdentBoundary(Body, i)) { P1.AppendChar(C); ++i; continue; }
+
+			const int32 e = IdentEnd(Body, i);
+			const FString Ident = Body.Mid(i, e - i);
+			const int32 paren = SkipSpace(Body, e);
+			const bool bCall = (paren < Len && Body[paren] == TEXT('('));
+
+			if (bCall && Ident.StartsWith(TEXT("UE_")))
+			{
+				const FString Name = Ident.Mid(3);
+				if (Registry.Find(FName(*Name)))
+				{
+					int32 depth = 0, m = paren;
+					for (; m < Len; ++m) { if (Body[m] == TEXT('(')) { ++depth; } else if (Body[m] == TEXT(')')) { if (--depth == 0) { break; } } }
+					const FString ArgsRaw = (m < Len) ? Body.Mid(paren + 1, m - (paren + 1)) : FString();
+					P1 += MakeIntrinsicVar(Name, MakeArgSig(ArgsRaw));
+					i = (m < Len) ? m + 1 : e;
+					continue;
+				}
+				// Unknown UE_ helper: keep the identifier, keep scanning its args.
+				P1 += Ident;
+				i = e;
+				continue;
+			}
+
+			// Don't rewrite a member access (`s.Contrast`, `p->Contrast`): only a bare identifier is the
+			// promoted property. Member fields that happen to share a property's name must be left alone.
+			const bool bMemberAccess = (i > 0 && Body[i - 1] == TEXT('.'))
+				|| (i > 1 && Body[i - 1] == TEXT('>') && Body[i - 2] == TEXT('-'));
+			if (!bMemberAccess)
+			{
+				if (const FName* Promoted = OwnerLib.PropRewrite.Find(FName(*Ident)))
+				{
+					P1 += Promoted->ToString();
+					i = e;
+					continue;
+				}
+			}
+			P1 += Ident;
+			i = e;
+		}
+
+		// Pass 2: append trailing context args to each call of a library function.
+		return InjectCalleeArgs(P1, Emit);
+	}
+
+	/** Collect the names of library functions called (syntactically `Name(`) in a body. */
+	static void CollectCalledFunctions(const FString& Body, const FShaderLabResolvedProgram& Program, TSet<FName>& Out)
+	{
+		const int32 Len = Body.Len();
+		for (int32 i = 0; i < Len; )
+		{
+			if (!IsIdentBoundary(Body, i)) { ++i; continue; }
+			const int32 e = IdentEnd(Body, i);
+			const int32 paren = SkipSpace(Body, e);
+			if (paren < Len && Body[paren] == TEXT('('))
+			{
+				const FName Ident(*Body.Mid(i, e - i));
+				if (Program.FunctionOwnerLibrary.Contains(Ident)) { Out.Add(Ident); }
+			}
+			i = e;
+		}
+	}
+
+	/**
+	 * Prepare a consuming body (Surface/Slab/Value/Interpolator/Vertex): rewrite calls to library functions
+	 * (appending their context args), emit the body's own UE_ intrinsics, and additionally create+wire the
+	 * intrinsics that called functions need (stage-validated). Fills OutWires (intrinsic inputs) and
+	 * OutReqProps (promoted property names the called functions need, which the caller also wires).
+	 */
+	static bool PrepareBody(
+		UMaterial& Material, EShaderLabIntrinsicFrequency Stage,
+		FString& InOutBody, int32 BodyLine, const FString& SrcPath,
+		const FLibraryEmit& Emit,
+		TArray<FIntrinsicWire>& OutWires, TSet<FName>& OutReqProps,
+		const TMap<FName, UMaterialExpression*>& InterpByName, TSet<FName>& UsedInterps,
+		TArray<FString>& OutErrors)
+	{
+		// Which library functions does this body call? (Scan the original body — function names are not
+		// touched by intrinsic substitution, so the result is order-independent.)
+		TSet<FName> Called;
+		if (Emit.HasLibraries())
+		{
+			CollectCalledFunctions(InOutBody, *Emit.Program, Called);
+		}
+
+		// The body's own UE_ intrinsics FIRST: EmitIntrinsics space-pads its substitutions so compile-error
+		// columns map accurately, and it reports offsets against THIS body — so it must run before callee-arg
+		// injection (which inserts text mid-line and would shift those columns).
+		if (!EmitIntrinsics(Material, Stage, InOutBody, BodyLine, SrcPath, OutWires, InterpByName, UsedInterps, OutErrors))
+		{
+			return false;
+		}
+
+		// Now rewrite each library-function call to pass the context args the callee needs. Safe to run
+		// after EmitIntrinsics: it only touches `Name(` for library functions, and appends already-final
+		// promoted/SLI identifiers.
+		if (Called.Num() > 0)
+		{
+			InOutBody = InjectCalleeArgs(InOutBody, Emit);
+		}
+
+		// Add intrinsics/props required by called functions (deduped against what the body already wired).
+		bool bOk = true;
+		for (const FName& Callee : Called)
+		{
+			const FFunctionCtx& Ctx = Emit.Ctx[Callee];
+			for (const FName& P : Ctx.ReqProps) { OutReqProps.Add(P); }
+
+			// Map a validation failure back to the library that actually contains the offending intrinsic,
+			// not this calling body (the intrinsic literal lives in the callee's source, not here).
+			int32 CalleeLib = INDEX_NONE;
+			Emit.Program->FindFunction(Callee, CalleeLib);
+			const FString CalleeSrc = (CalleeLib != INDEX_NONE)
+				? MakeLineDirectivePath(Emit.Program->Libraries[CalleeLib].Model.SourceFilePath) : SrcPath;
+
+			for (const FIntrinsicUse& Use : Ctx.ReqIntr)
+			{
+				const FName InputName(*MakeIntrinsicVar(Use.Name, Use.ArgSig));
+				if (OutWires.ContainsByPredicate([&](const FIntrinsicWire& W) { return W.InputName == InputName; }))
+				{
+					continue;
+				}
+				UMaterialExpression* Expr = nullptr;
+				int32 OutIdx = 0;
+				FString Err;
+				if (!CreateIntrinsicNode(Material, Use.Name, Use.ArgsRaw, Stage, Expr, OutIdx, Err))
+				{
+					OutErrors.Add(FString::Printf(TEXT("%s(1,1): error: %s (in library function '%s', reached from %s)"),
+						*CalleeSrc, *Err, *Callee.ToString(), *FPaths::GetCleanFilename(SrcPath)));
+					bOk = false;
+					continue;
+				}
+				OutWires.Add(FIntrinsicWire{ InputName, Expr, OutIdx });
+			}
+		}
+		return bOk;
+	}
+
 	/** A created property parameter node (shared across all slabs/values that reference it). */
 	struct FParamNode
 	{
 		UMaterialExpression* Expr = nullptr;
 		bool bIsTexture = false;
 	};
+
+	/**
+	 * Wire the promoted-property parameter nodes a body needs onto its Custom node: every non-StaticBool
+	 * property that is either referenced literally in the body OR required by a called library function.
+	 * Iterating the (deduped) promoted property set once means a property that is both never doubles up.
+	 */
+	static void WirePropInputs(UMaterialExpressionCustom& Custom, const FShaderLabResolvedProgram& Program,
+		const TMap<FName, FParamNode>& PropertyNodes, const FString& InBody, const TSet<FName>& ReqProps)
+	{
+		for (const FShaderLabProperty& Prop : Program.Properties)
+		{
+			if (Prop.Type == EShaderLabPropertyType::StaticBool)
+			{
+				continue;
+			}
+			if (!ReqProps.Contains(Prop.Name) && !ReferencesToken(InBody, Prop.Name.ToString()))
+			{
+				continue;
+			}
+			const FParamNode* Node = PropertyNodes.Find(Prop.Name);
+			if (Node && Node->Expr)
+			{
+				FCustomInput In;
+				In.InputName = Prop.Name;
+				In.Input.Connect(0, Node->Expr);
+				Custom.Inputs.Add(In);
+			}
+		}
+	}
 
 	/** Map an SL_INTERPOLATOR return type to a Custom-node output type (parser guarantees float1..4). */
 	static ECustomMaterialOutputType InterpolatorOutputType(const FString& ReturnType)
@@ -511,10 +1122,14 @@ namespace ShaderLabGraph
 		return Out.IsEmpty() ? FString(TEXT("Unnamed")) : Out;
 	}
 
-	/** Virtual `#include` path for a shader's generated local-code header (empty if it has no local code). */
+	/**
+	 * Virtual `#include` path for a shader's generated header (free local code + emitted library functions),
+	 * or empty when the shader has neither local code nor `.uslfunc` imports. Gated on Model alone so the
+	 * node-include side (AddIncludes) and the file-writing side (WriteLocalCodeInclude) always agree.
+	 */
 	static FString LocalCodeVirtualPath(const FShaderLabModel& Model)
 	{
-		if (Model.LocalCode.Num() == 0)
+		if (Model.LocalCode.Num() == 0 && Model.Imports.Num() == 0)
 		{
 			return FString();
 		}
@@ -574,23 +1189,92 @@ namespace ShaderLabGraph
 	 * #includes this file, so helpers/structs/globals are defined-before-use for all pixel/vertex bodies
 	 * regardless of the translator's per-node compile order. No-op when the shader has no local code.
 	 */
-	static bool WriteLocalCodeInclude(const FShaderLabModel& Model, TArray<FString>& OutErrors)
+	/** Join an author signature with the trailing context params/args (handles the empty-signature case). */
+	static FString JoinSignature(const FString& SignatureInner, const FString& Trailing)
 	{
-		if (Model.LocalCode.Num() == 0)
+		const FString Sig = SignatureInner.TrimStartAndEnd();
+		if (Trailing.IsEmpty()) { return Sig; }
+		if (Sig.IsEmpty()) { return Trailing; }
+		return Sig + TEXT(", ") + Trailing;
+	}
+
+	static bool WriteLocalCodeInclude(const FShaderLabModel& Model, const FLibraryEmit& Emit, TArray<FString>& OutErrors)
+	{
+		if (Model.LocalCode.Num() == 0 && !Emit.HasLibraries())
 		{
 			return true;
 		}
 		const FString SrcPath = MakeLineDirectivePath(Model.SourceFilePath);
 		FString Content;
-		Content += FString::Printf(TEXT("// Generated by ShaderLab from %s.usl - do not edit.\n"), *Model.ShaderName);
+		Content += FString::Printf(TEXT("// Generated by ShaderLab from %s - do not edit.\n"), *Model.ShaderName);
 		Content += TEXT("#pragma once\n");
 		Content += FString::Printf(TEXT("#include \"%s\"\n"), SHADERLAB_COMMON_INCLUDE);
 		Content += FString::Printf(TEXT("#include \"%s\"\n"), SHADERLAB_FUNCTIONS_INCLUDE);
+
+		// Imported library dependencies: real `.ush` includes, then library free HLSL (in dependency order),
+		// so library functions below see their own helpers/structs/globals.
+		if (Emit.HasLibraries())
+		{
+			TSet<FString> SeenIncludes;
+			for (const FShaderLabResolvedLibrary& Lib : Emit.Program->Libraries)
+			{
+				for (const FString& Inc : Lib.Model.Includes)
+				{
+					if (!Inc.IsEmpty() && !SeenIncludes.Contains(Inc))
+					{
+						SeenIncludes.Add(Inc);
+						Content += FString::Printf(TEXT("#include \"%s\"\n"), *Inc);
+					}
+				}
+			}
+			for (const FShaderLabResolvedLibrary& Lib : Emit.Program->Libraries)
+			{
+				const FString LibSrc = MakeLineDirectivePath(Lib.Model.SourceFilePath);
+				for (const FShaderLabLocalCode& LC : Lib.Model.LocalCode)
+				{
+					Content += FString::Printf(TEXT("#line %d \"%s\"\n"), FMath::Max(LC.Line, 1), *LibSrc);
+					Content += LC.Text;
+					Content += TEXT("\n");
+				}
+			}
+		}
+
 		for (const FShaderLabLocalCode& LC : Model.LocalCode)
 		{
 			Content += FString::Printf(TEXT("#line %d \"%s\"\n"), FMath::Max(LC.Line, 1), *SrcPath);
 			Content += LC.Text;
 			Content += TEXT("\n");
+		}
+
+		// Library functions actually reached from the shader's bodies (Emit.Ctx holds exactly those). Emit
+		// prototypes for all first so intra-/cross-library calls resolve regardless of declaration order,
+		// then the rewritten definitions in dependency order.
+		if (Emit.HasLibraries())
+		{
+			Content += TEXT("#line 1 \"ShaderLabGenerated.ush\"\n");
+			for (const FShaderLabResolvedLibrary& Lib : Emit.Program->Libraries)
+			{
+				for (const FShaderLabFunction& Fn : Lib.Model.Functions)
+				{
+					const FFunctionCtx* Ctx = Emit.Ctx.Find(Fn.Name);
+					if (!Ctx || Ctx->State != 2) { continue; }
+					const FString Sig = JoinSignature(Fn.SignatureInner, BuildTrailing(*Ctx, *Emit.Program, /*bArgs*/ false));
+					Content += FString::Printf(TEXT("%s %s(%s);\n"), *Fn.ReturnType, *Fn.Name.ToString(), *Sig);
+				}
+			}
+			for (const FShaderLabResolvedLibrary& Lib : Emit.Program->Libraries)
+			{
+				const FString LibSrc = MakeLineDirectivePath(Lib.Model.SourceFilePath);
+				for (const FShaderLabFunction& Fn : Lib.Model.Functions)
+				{
+					const FFunctionCtx* Ctx = Emit.Ctx.Find(Fn.Name);
+					if (!Ctx || Ctx->State != 2) { continue; }
+					const FString Sig = JoinSignature(Fn.SignatureInner, BuildTrailing(*Ctx, *Emit.Program, /*bArgs*/ false));
+					const FString RewrittenBody = RewriteFunctionBody(Fn.Body, Lib, Emit);
+					Content += FString::Printf(TEXT("%s %s(%s)\n{\n%s}\n"), *Fn.ReturnType, *Fn.Name.ToString(), *Sig,
+						*WrapBodyWithLineMapping(RewrittenBody, Fn.BodyLine, LibSrc));
+				}
+			}
 		}
 
 		const FString GenDir = FShaderLabGraphBuilder::GetGeneratedShaderDir();
@@ -643,6 +1327,7 @@ namespace ShaderLabGraph
 	static UMaterialExpressionSubstrateSlabBSDF* BuildSlab(
 		UMaterial& Material, UMaterialEditorOnlyData& EditorOnly, const FString& OutParamName,
 		const FString& InBody, int32 BodyLine, const FShaderLabModel& Model,
+		const FShaderLabResolvedProgram& Program, const FLibraryEmit& Emit,
 		const TMap<FName, FParamNode>& PropertyNodes,
 		const TMap<FName, UMaterialExpression*>& InterpByName, TSet<FName>& UsedInterps,
 		bool bAllowMaterialOutputs, int32& IoY, TArray<FString>& OutErrors)
@@ -672,7 +1357,8 @@ namespace ShaderLabGraph
 
 		FString Body = InBody;
 		TArray<FIntrinsicWire> Wires;
-		if (!EmitIntrinsics(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Wires, InterpByName, UsedInterps, OutErrors))
+		TSet<FName> ReqProps;
+		if (!PrepareBody(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Emit, Wires, ReqProps, InterpByName, UsedInterps, OutErrors))
 		{
 			return nullptr;
 		}
@@ -683,21 +1369,7 @@ namespace ShaderLabGraph
 			In.Input.Connect(Wire.OutputIndex, Wire.Expr);
 			Custom->Inputs.Add(In);
 		}
-		for (const FShaderLabProperty& Prop : Model.Properties)
-		{
-			if (Prop.Type == EShaderLabPropertyType::StaticBool || !ReferencesToken(InBody, Prop.Name.ToString()))
-			{
-				continue;
-			}
-			const FParamNode* Node = PropertyNodes.Find(Prop.Name);
-			if (Node && Node->Expr)
-			{
-				FCustomInput In;
-				In.InputName = Prop.Name;
-				In.Input.Connect(0, Node->Expr);
-				Custom->Inputs.Add(In);
-			}
-		}
+		WirePropInputs(*Custom, Program, PropertyNodes, InBody, ReqProps);
 
 		const FString SrcPath = MakeLineDirectivePath(Model.SourceFilePath);
 		FString Code = FString::Printf(TEXT("FShaderLabSurface %s = ShaderLabDefaultSurface();\n{\n%s}\n"),
@@ -754,6 +1426,7 @@ namespace ShaderLabGraph
 	static bool BuildEmissiveEntry(
 		UMaterial& Material, UMaterialEditorOnlyData& EditorOnly, const TCHAR* StructName, const TCHAR* DefaultFn,
 		const FString& OutParamName, const FString& InBody, int32 BodyLine, const FShaderLabModel& Model,
+		const FShaderLabResolvedProgram& Program, const FLibraryEmit& Emit,
 		const TMap<FName, FParamNode>& PropertyNodes,
 		const TMap<FName, UMaterialExpression*>& InterpByName, TSet<FName>& UsedInterps,
 		int32& IoY, TArray<FString>& OutErrors)
@@ -765,7 +1438,8 @@ namespace ShaderLabGraph
 
 		FString Body = InBody;
 		TArray<FIntrinsicWire> Wires;
-		if (!EmitIntrinsics(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Wires, InterpByName, UsedInterps, OutErrors))
+		TSet<FName> ReqProps;
+		if (!PrepareBody(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Emit, Wires, ReqProps, InterpByName, UsedInterps, OutErrors))
 		{
 			return false;
 		}
@@ -776,21 +1450,7 @@ namespace ShaderLabGraph
 			In.Input.Connect(Wire.OutputIndex, Wire.Expr);
 			Custom->Inputs.Add(In);
 		}
-		for (const FShaderLabProperty& Prop : Model.Properties)
-		{
-			if (Prop.Type == EShaderLabPropertyType::StaticBool || !ReferencesToken(InBody, Prop.Name.ToString()))
-			{
-				continue;
-			}
-			const FParamNode* Node = PropertyNodes.Find(Prop.Name);
-			if (Node && Node->Expr)
-			{
-				FCustomInput In;
-				In.InputName = Prop.Name;
-				In.Input.Connect(0, Node->Expr);
-				Custom->Inputs.Add(In);
-			}
-		}
+		WirePropInputs(*Custom, Program, PropertyNodes, InBody, ReqProps);
 
 		const bool bUsesColor = ReferencesToken(InBody, OutParamName + TEXT(".Color"));
 		const bool bUsesOpacity = ReferencesToken(InBody, OutParamName + TEXT(".Opacity"));
@@ -828,6 +1488,7 @@ namespace ShaderLabGraph
 	/** Build a Custom node whose return value is the scalar Value-block body. Output 0 is the scalar. */
 	static UMaterialExpressionCustom* BuildValueNode(
 		UMaterial& Material, const FShaderLabValue& Value, const FShaderLabModel& Model,
+		const FShaderLabResolvedProgram& Program, const FLibraryEmit& Emit,
 		const TMap<FName, FParamNode>& PropertyNodes,
 		const TMap<FName, UMaterialExpression*>& InterpByName, TSet<FName>& UsedInterps,
 		int32& IoY, TArray<FString>& OutErrors)
@@ -839,7 +1500,8 @@ namespace ShaderLabGraph
 
 		FString Body = Value.Body;
 		TArray<FIntrinsicWire> Wires;
-		if (!EmitIntrinsics(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, Value.BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Wires, InterpByName, UsedInterps, OutErrors))
+		TSet<FName> ReqProps;
+		if (!PrepareBody(Material, EShaderLabIntrinsicFrequency::PixelOnly, Body, Value.BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Emit, Wires, ReqProps, InterpByName, UsedInterps, OutErrors))
 		{
 			return nullptr;
 		}
@@ -850,21 +1512,7 @@ namespace ShaderLabGraph
 			In.Input.Connect(Wire.OutputIndex, Wire.Expr);
 			Custom->Inputs.Add(In);
 		}
-		for (const FShaderLabProperty& Prop : Model.Properties)
-		{
-			if (Prop.Type == EShaderLabPropertyType::StaticBool || !ReferencesToken(Value.Body, Prop.Name.ToString()))
-			{
-				continue;
-			}
-			const FParamNode* Node = PropertyNodes.Find(Prop.Name);
-			if (Node && Node->Expr)
-			{
-				FCustomInput In;
-				In.InputName = Prop.Name;
-				In.Input.Connect(0, Node->Expr);
-				Custom->Inputs.Add(In);
-			}
-		}
+		WirePropInputs(*Custom, Program, PropertyNodes, Value.Body, ReqProps);
 
 		// The body itself contains `return <scalar>;`, so it is the Custom function's body directly.
 		const FString SrcPath = MakeLineDirectivePath(Model.SourceFilePath);
@@ -880,6 +1528,7 @@ namespace ShaderLabGraph
 	 */
 	static UMaterialExpression* BuildInterpolatorNode(
 		UMaterial& Material, const FShaderLabInterpolator& Interp, const FShaderLabModel& Model,
+		const FShaderLabResolvedProgram& Program, const FLibraryEmit& Emit,
 		const TMap<FName, FParamNode>& PropertyNodes, int32& IoY, TArray<FString>& OutErrors)
 	{
 		UMaterialExpressionCustom* Custom = NewExpr<UMaterialExpressionCustom>(Material, IoY, -600);
@@ -890,9 +1539,10 @@ namespace ShaderLabGraph
 		// Vertex frequency: pixel-only intrinsics (incl. UE_Interpolator) are rejected. No interpolator map.
 		FString Body = Interp.Body;
 		TArray<FIntrinsicWire> Wires;
+		TSet<FName> ReqProps;
 		const TMap<FName, UMaterialExpression*> EmptyInterp;
 		TSet<FName> IgnoredUsed;
-		if (!EmitIntrinsics(Material, EShaderLabIntrinsicFrequency::VertexOnly, Body, Interp.BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Wires, EmptyInterp, IgnoredUsed, OutErrors))
+		if (!PrepareBody(Material, EShaderLabIntrinsicFrequency::VertexOnly, Body, Interp.BodyLine, MakeLineDirectivePath(Model.SourceFilePath), Emit, Wires, ReqProps, EmptyInterp, IgnoredUsed, OutErrors))
 		{
 			return nullptr;
 		}
@@ -903,21 +1553,7 @@ namespace ShaderLabGraph
 			In.Input.Connect(Wire.OutputIndex, Wire.Expr);
 			Custom->Inputs.Add(In);
 		}
-		for (const FShaderLabProperty& Prop : Model.Properties)
-		{
-			if (Prop.Type == EShaderLabPropertyType::StaticBool || !ReferencesToken(Interp.Body, Prop.Name.ToString()))
-			{
-				continue;
-			}
-			const FParamNode* Node = PropertyNodes.Find(Prop.Name);
-			if (Node && Node->Expr)
-			{
-				FCustomInput In;
-				In.InputName = Prop.Name;
-				In.Input.Connect(0, Node->Expr);
-				Custom->Inputs.Add(In);
-			}
-		}
+		WirePropInputs(*Custom, Program, PropertyNodes, Interp.Body, ReqProps);
 
 		// The body contains `return <expr>;`, so it is the Custom function's body directly.
 		Custom->Code = WrapBodyWithLineMapping(Body, Interp.BodyLine, MakeLineDirectivePath(Model.SourceFilePath));
@@ -1078,10 +1714,78 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 		return false;
 	}
 
-	// Emit the shader's free top-level HLSL (local functions/structs/globals) to a generated header that
-	// every Custom node #includes at file scope (defined-before-use for all pixel/vertex bodies). No-op
-	// when the shader declares none. Guard against graph intrinsics in local code first (clear .usl error).
-	if (!CheckLocalCodeIntrinsics(Model, OutErrors) || !WriteLocalCodeInclude(Model, OutErrors))
+	// Resolve `.uslfunc` imports (transitively): promote their properties onto this material and gather the
+	// functions to emit. With no imports this is just the shader's own properties. Then compute the context
+	// (properties + intrinsics) each reachable library function needs, so emission and call sites agree.
+	FShaderLabResolvedProgram Program;
+	FLibraryEmit Emit;
+	Emit.Program = &Program;
+	if (Model.Imports.Num() > 0)
+	{
+		FShaderLabImportResolver::FSourceLoader Loader =
+			[](const FString& VirtualPath, FString& OutSource, FString& OutDiskPath, FString& OutError) -> bool
+		{
+			if (!ResolveVirtualShaderFile(VirtualPath, OutDiskPath))
+			{
+				OutError = TEXT("no shader-source directory maps this virtual path");
+				return false;
+			}
+			if (!FFileHelper::LoadFileToString(OutSource, *OutDiskPath))
+			{
+				OutError = FString::Printf(TEXT("cannot read '%s'"), *OutDiskPath);
+				return false;
+			}
+			return true;
+		};
+		if (!FShaderLabImportResolver::Resolve(Model, Loader, Program, OutErrors))
+		{
+			return false;
+		}
+		// Library free HLSL (non-function) is pure like shader local code — reject graph intrinsics in it.
+		for (const FShaderLabResolvedLibrary& Lib : Program.Libraries)
+		{
+			if (!CheckLocalCodeIntrinsics(Lib.Model, OutErrors))
+			{
+				return false;
+			}
+		}
+	}
+	else
+	{
+		Program.Properties = Model.Properties;
+	}
+
+	// Compute the transitive context of every library function reachable from the shader's bodies.
+	if (Emit.HasLibraries())
+	{
+		TSet<FName> DirectlyCalled;
+		auto Collect = [&](const FString& Body) { CollectCalledFunctions(Body, Program, DirectlyCalled); };
+		if (Model.bHasSurface) { Collect(Model.SurfaceBody); }
+		for (const FShaderLabSlab& Slab : Model.Slabs) { Collect(Slab.Body); }
+		for (const FShaderLabValue& Value : Model.Values) { Collect(Value.Body); }
+		for (const FShaderLabInterpolator& Interp : Model.Interpolators) { Collect(Interp.Body); }
+		if (Model.bHasVertex) { Collect(Model.VertexBody); }
+		for (const FName& Fn : DirectlyCalled)
+		{
+			if (!ComputeFunctionCtx(Fn, Emit, OutErrors))
+			{
+				return false;
+			}
+		}
+	}
+
+	// Promoted properties required (transitively) by any reachable library function — these get a parameter
+	// node even though they never appear literally in a shader body.
+	TSet<FName> GloballyUsedReqProps;
+	for (const TPair<FName, FFunctionCtx>& Pair : Emit.Ctx)
+	{
+		for (const FName& P : Pair.Value.ReqProps) { GloballyUsedReqProps.Add(P); }
+	}
+
+	// Emit the shader's free top-level HLSL (local functions/structs/globals) AND the rewritten library
+	// functions to a generated header that every Custom node #includes at file scope (defined-before-use
+	// for all pixel/vertex bodies). Guard against graph intrinsics in the shader's local code first.
+	if (!CheckLocalCodeIntrinsics(Model, OutErrors) || !WriteLocalCodeInclude(Model, Emit, OutErrors))
 	{
 		return false;
 	}
@@ -1117,6 +1821,32 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 		return false;
 	};
 
+	// A promoted property gets a node if a body references it directly OR a reachable library function needs
+	// it. StaticBool additionally counts references inside reachable library function bodies (its promoted
+	// name equals its bare name, and it reaches those bodies through the global `#define`).
+	auto IsPropUsed = [&](const FShaderLabProperty& Prop) -> bool
+	{
+		const FString NameStr = Prop.Name.ToString();
+		if (IsPropertyReferenced(Prop.Name, NameStr))
+		{
+			return true;
+		}
+		if (Prop.Type == EShaderLabPropertyType::StaticBool)
+		{
+			for (const TPair<FName, FFunctionCtx>& Pair : Emit.Ctx)
+			{
+				int32 LibIdx = INDEX_NONE;
+				const FShaderLabFunction* Fn = Program.FindFunction(Pair.Key, LibIdx);
+				if (Fn && ReferencesToken(Fn->Body, NameStr))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+		return GloballyUsedReqProps.Contains(Prop.Name);
+	};
+
 	// 1) Create a parameter node per property referenced by any stage.
 	TMap<FName, FParamNode> PropertyNodes;
 	// Static-switch selectors funneled into the ParameterAnchor: each is a StaticSwitch over two
@@ -1132,13 +1862,13 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 	TMap<FName, UMaterialExpression*> InterpByName;
 	TSet<FName> UsedInterps;
 
-	for (const FShaderLabProperty& Prop : Model.Properties)
+	for (const FShaderLabProperty& Prop : Program.Properties)
 	{
 		const FString NameStr = Prop.Name.ToString();
 
 		if (Prop.Type == EShaderLabPropertyType::StaticBool)
 		{
-			if (IsPropertyReferenced(Prop.Name, NameStr))
+			if (IsPropUsed(Prop))
 			{
 				// Real static-switch parameter so Material Instances can override it (shown in the MIC editor).
 				// Reached for visibility via the selector below (which the anchor connects).
@@ -1173,7 +1903,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 			continue;
 		}
 
-		if (!IsPropertyReferenced(Prop.Name, NameStr))
+		if (!IsPropUsed(Prop))
 		{
 			continue; // Unused value property: skip (keeps the graph minimal and deterministic).
 		}
@@ -1238,7 +1968,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 			OutErrors.Add(FString::Printf(TEXT("Duplicate interpolator name '%s'"), *Interp.Name.ToString()));
 			return false;
 		}
-		UMaterialExpression* Node = BuildInterpolatorNode(Material, Interp, Model, PropertyNodes, ParamY, OutErrors);
+		UMaterialExpression* Node = BuildInterpolatorNode(Material, Interp, Model, Program, Emit, PropertyNodes, ParamY, OutErrors);
 		if (!Node)
 		{
 			return false;
@@ -1251,7 +1981,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 	{
 		// PostProcess domain: Color -> EmissiveColor, Opacity -> Opacity (no Substrate slab).
 		if (!BuildEmissiveEntry(Material, *EditorOnly, TEXT("FShaderLabPostProcess"), TEXT("ShaderLabDefaultPostProcess"),
-			SurfaceOutParam->Name, Model.SurfaceBody, Model.SurfaceBodyLine, Model, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors))
+			SurfaceOutParam->Name, Model.SurfaceBody, Model.SurfaceBodyLine, Model, Program, Emit, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors))
 		{
 			return false;
 		}
@@ -1259,7 +1989,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 	else if (Model.bHasSurface && Model.SurfaceEntry == EShaderLabEntry::UI)
 	{
 		if (!BuildEmissiveEntry(Material, *EditorOnly, TEXT("FShaderLabUI"), TEXT("ShaderLabDefaultUI"),
-			SurfaceOutParam->Name, Model.SurfaceBody, Model.SurfaceBodyLine, Model, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors))
+			SurfaceOutParam->Name, Model.SurfaceBody, Model.SurfaceBodyLine, Model, Program, Emit, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors))
 		{
 			return false;
 		}
@@ -1270,7 +2000,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 		// allowed as material-level outputs.
 		UMaterialExpressionSubstrateSlabBSDF* Slab = BuildSlab(
 			Material, *EditorOnly, SurfaceOutParam->Name, Model.SurfaceBody, Model.SurfaceBodyLine,
-			Model, PropertyNodes, InterpByName, UsedInterps, /*bAllowMaterialOutputs*/ true, ParamY, OutErrors);
+			Model, Program, Emit, PropertyNodes, InterpByName, UsedInterps, /*bAllowMaterialOutputs*/ true, ParamY, OutErrors);
 		if (!Slab)
 		{
 			return false;
@@ -1291,7 +2021,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 			}
 			UMaterialExpressionSubstrateSlabBSDF* Slab = BuildSlab(
 				Material, *EditorOnly, SlabDecl.OutParamName, SlabDecl.Body, SlabDecl.BodyLine,
-				Model, PropertyNodes, InterpByName, UsedInterps, /*bAllowMaterialOutputs*/ false, ParamY, OutErrors);
+				Model, Program, Emit, PropertyNodes, InterpByName, UsedInterps, /*bAllowMaterialOutputs*/ false, ParamY, OutErrors);
 			if (!Slab)
 			{
 				return false;
@@ -1308,7 +2038,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 				return false;
 			}
 			UMaterialExpressionCustom* ValueNode = BuildValueNode(
-				Material, ValueDecl, Model, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors);
+				Material, ValueDecl, Model, Program, Emit, PropertyNodes, InterpByName, UsedInterps, ParamY, OutErrors);
 			if (!ValueNode)
 			{
 				return false;
@@ -1380,13 +2110,14 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 
 			FString Code;
 
-			// Intrinsics (Stage = vertex).
+			// Intrinsics (Stage = vertex) + library-function context.
 			FString VertexBody = Model.VertexBody;
 			TArray<FIntrinsicWire> VtxIntrinsicWires;
+			TSet<FName> VtxReqProps;
 			// Vertex stage: UE_Interpolator is pixel-only, so pass an empty interpolator map (rejected there).
 			const TMap<FName, UMaterialExpression*> EmptyInterp;
 			TSet<FName> IgnoredUsedInterps;
-			if (!EmitIntrinsics(Material, EShaderLabIntrinsicFrequency::VertexOnly, VertexBody, Model.VertexBodyLine, MakeLineDirectivePath(Model.SourceFilePath), VtxIntrinsicWires, EmptyInterp, IgnoredUsedInterps, OutErrors))
+			if (!PrepareBody(Material, EShaderLabIntrinsicFrequency::VertexOnly, VertexBody, Model.VertexBodyLine, MakeLineDirectivePath(Model.SourceFilePath), Emit, VtxIntrinsicWires, VtxReqProps, EmptyInterp, IgnoredUsedInterps, OutErrors))
 			{
 				return false;
 			}
@@ -1397,27 +2128,7 @@ bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabMode
 				In.Input.Connect(Wire.OutputIndex, Wire.Expr);
 				VCustom->Inputs.Add(In);
 			}
-
-			for (const FShaderLabProperty& Prop : Model.Properties)
-			{
-				if (Prop.Type == EShaderLabPropertyType::StaticBool)
-				{
-					continue;
-				}
-				if (!ReferencesToken(Model.VertexBody, Prop.Name.ToString()))
-				{
-					continue;
-				}
-				const FParamNode* Node = PropertyNodes.Find(Prop.Name);
-				if (!Node || !Node->Expr)
-				{
-					continue;
-				}
-				FCustomInput In;
-				In.InputName = Prop.Name;
-				In.Input.Connect(0, Node->Expr);
-				VCustom->Inputs.Add(In);
-			}
+			WirePropInputs(*VCustom, Program, PropertyNodes, Model.VertexBody, VtxReqProps);
 
 			const FString VSrcPath = MakeLineDirectivePath(Model.SourceFilePath);
 			Code += FString::Printf(TEXT("FShaderLabVertex %s = ShaderLabDefaultVertex();\n{\n%s}\n"),

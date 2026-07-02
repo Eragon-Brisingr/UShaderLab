@@ -25,6 +25,19 @@
 // Scalar/Color/Vector defaults come from the HLSL initializer; texture default from DefaultTexture.
 #define SL_PROPERTY(...)
 
+// Function-library import. Annotates the `#include "...uslfunc"` on the NEXT line, carrying options such
+// as Namespace= (prefixes the promoted parameters so same-named properties across libraries stay distinct).
+// A plain `#include "...uslfunc"` (no marker) imports with default by-name merging.
+//   SL_IMPORT(Namespace = "Detail")
+//   #include "/Project/Lib/DetailLib.uslfunc"
+#define SL_IMPORT(...)
+
+// Library function (`.uslfunc` files only). Precedes a normal HLSL function; it may use UE_ intrinsics,
+// reference the library's own properties, and call other library functions.
+//   SL_FUNCTION()
+//   float3 ApplyDetail(float3 baseColor, float2 uv) { ... }
+#define SL_FUNCTION(...)
+
 // Pixel/vertex entry points. Precede a `void Name(inout F... X) { ... }` (Vertex takes FShaderLabVertex).
 #define SL_SURFACE(...)
 #define SL_POSTPROCESS(...)
