@@ -64,4 +64,5 @@ void FShaderLabIntrinsicRegistry::RegisterBuiltins()
 	RegisterParticleIntrinsics(*this);
 	RegisterDecalIntrinsics(*this);
 	RegisterAtmosphereIntrinsics(*this);
+	RegisterDistanceFieldIntrinsics(*this);
 }

@@ -44,3 +44,4 @@ void RegisterTimeIntrinsics(FShaderLabIntrinsicRegistry& Registry);
 void RegisterParticleIntrinsics(FShaderLabIntrinsicRegistry& Registry);
 void RegisterDecalIntrinsics(FShaderLabIntrinsicRegistry& Registry);
 void RegisterAtmosphereIntrinsics(FShaderLabIntrinsicRegistry& Registry);
+void RegisterDistanceFieldIntrinsics(FShaderLabIntrinsicRegistry& Registry);
