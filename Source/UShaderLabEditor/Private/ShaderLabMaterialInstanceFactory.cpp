@@ -48,6 +48,8 @@ namespace
 		case EShaderLabDomain::PostProcess: return TEXT("PostProcess");
 		case EShaderLabDomain::UI:          return TEXT("UI");
 		case EShaderLabDomain::Decal:       return TEXT("Decal");
+		case EShaderLabDomain::Volume:		return TEXT("Volume");
+		case EShaderLabDomain::LightFunction: return TEXT("LightFunction");
 		}
 		checkNoEntry();
 		return FString();
@@ -62,6 +64,8 @@ namespace
 		case EShaderLabBlendMode::Translucent: return TEXT("Translucent");
 		case EShaderLabBlendMode::Additive:    return TEXT("Additive");
 		case EShaderLabBlendMode::Modulate:    return TEXT("Modulate");
+		case EShaderLabBlendMode::AlphaComposite: return TEXT("AlphaComposite");
+		case EShaderLabBlendMode::AlphaHoldout: return TEXT("AlphaHoldout");
 		}
 		checkNoEntry();
 		return FString();
