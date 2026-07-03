@@ -32,6 +32,10 @@ public:
 	virtual bool HasOverridenBaseProperties() const override;
 	//~ End UMaterialInstance interface
 
+	//~ UObject interface
+	virtual void PostLoad() override;
+	//~ End UObject interface
+
 #if WITH_EDITOR
 	//~ UObject interface
 	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
@@ -47,4 +51,63 @@ public:
 	 * material. Works for any instance depth (child instances inherit the root's path).
 	 */
 	static FString GetShaderLabPath(const UMaterialInterface* Material);
+
+#if WITH_EDITOR
+	/**
+	 * Re-derive this ROOT instance's cook-inclusion data (CachedExpressionData copy + profile overrides) from the
+	 * CURRENT base graph. Called by the editor's `.usl` hot-reload path after the base material is rebuilt: the
+	 * base graph's referenced assets may have changed (MPC/profile added/removed), but BuildSelfContainedCachedExpressionData
+	 * early-outs on the existing copy and the anti-reset flag keeps stock UpdateCachedData from refreshing it — so
+	 * the resident MIC would otherwise keep stale data (and an in-editor iterative cook would serialize it). Resets
+	 * the derived state first, then rebuilds. No-op on non-root instances. (The packaged BuildCookRun path loads the
+	 * MIC fresh → PostLoad re-derives, so the shipped pak is never stale; this only hardens the in-editor session.)
+	 */
+	void RefreshShaderLabDerivedData();
+
+	/**
+	 * Test/diagnostic: does this instance carry its OWN FMaterialCachedExpressionData (vs. falling back to the
+	 * parent's via GetCachedExpressionData)? Only the own copy is serialized into the cook, so a regression that
+	 * dropped it — or the anti-reset flag that keeps it alive — is only observable through this, not through
+	 * GetCachedExpressionData() (which hides the distinction behind the parent fallback).
+	 */
+	bool HasOwnShaderLabCachedExpressionData() const { return CachedExpressionData != nullptr; }
+#endif
+
+private:
+	/**
+	 * Return this instance's immediate parent iff it is a ShaderLab /Script base material (i.e. this is a ROOT
+	 * instance — see the class comment / HasOverridenBaseProperties); nullptr otherwise. The single source of truth
+	 * for "am I a root", used by HasOverridenBaseProperties, the cook-data builders and the hot-reload refresh.
+	 */
+	const UMaterial* GetShaderLabRootBase() const;
+
+#if WITH_EDITOR
+	/**
+	 * Give this ROOT instance its OWN FMaterialCachedExpressionData (a copy of the /Script base material's).
+	 * Stock UMaterialInstanceConstant only builds its own for layered instances; otherwise it defers to the
+	 * parent's. Our parent is the MEMORY-ONLY /Script base material, whose cached data is never serialized —
+	 * so the /Game assets the base graph references (Material Parameter Collections, texture assets, functions)
+	 * would be invisible to the cook's reference gathering AND never loaded at runtime (e.g. an MPC's uniform
+	 * buffer → fatal "Failed to find parameter collection buffer"). Copying the base's cached data onto this
+	 * instance makes the engine's standard UMaterialInterface::Serialize harvest + serialize those hard refs.
+	 * FMaterialCachedExpressionData is serialized ONLY under a cooking archive (MaterialInterface.cpp), so a
+	 * plain in-editor save does NOT persist it — it is re-derived each load/cook, keeping the memory base
+	 * resource-transparent (editing the .usl needs no MIC re-save).
+	 */
+	void BuildSelfContainedCachedExpressionData();
+
+	/**
+	 * Set this ROOT instance's Subsurface/Specular/Toon profile overrides from the source `.usl` model's profile
+	 * paths. Unlike Material Parameter Collections, Substrate profiles are not part of FMaterialCachedExpressionData;
+	 * they live on the memory-only /Script base and resolve via the parent chain, so they are never cooked. Setting
+	 * them as this instance's own hard-ref overrides makes the cook include them and the runtime apply them.
+	 *
+	 * NOTE: unlike CachedExpressionData, the override fields (bOverride*Profile / *ProfileOverride) are ordinary
+	 * UPROPERTYs — a plain in-editor save DOES persist them. That is harmless: PostLoad re-derives them every load
+	 * (self-healing if the .usl's profile path later changes), and the generating commandlet does not save after
+	 * PostLoad, so the checked-in demo .uassets carry no override. It is NOT cook-only-serialized the way the
+	 * cached-expression copy is.
+	 */
+	void ApplyShaderLabProfileOverrides();
+#endif
 };
