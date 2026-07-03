@@ -25,6 +25,7 @@ namespace ShaderLabSettings_Private
 			FName(TEXT("bContactShadows")),
 			FName(TEXT("bIsThinSurface")),
 			FName(TEXT("DitheredLODTransition")),
+			FName(TEXT("RefractionMethod")),
 		};
 		return Names;
 	}

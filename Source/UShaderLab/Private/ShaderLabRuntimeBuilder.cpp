@@ -17,6 +17,8 @@ void FShaderLabRuntimeBuilder::ApplySettings(UMaterial& Material, const FShaderL
 	case EShaderLabDomain::PostProcess: Material.MaterialDomain = MD_PostProcess; break;
 	case EShaderLabDomain::UI: Material.MaterialDomain = MD_UI; break;
 	case EShaderLabDomain::Decal: Material.MaterialDomain = MD_DeferredDecal; break;
+	case EShaderLabDomain::Volume: Material.MaterialDomain = MD_Volume; break;
+	case EShaderLabDomain::LightFunction: Material.MaterialDomain = MD_LightFunction; break;
 	case EShaderLabDomain::Surface:
 	default: Material.MaterialDomain = MD_Surface; break;
 	}
@@ -27,6 +29,8 @@ void FShaderLabRuntimeBuilder::ApplySettings(UMaterial& Material, const FShaderL
 	case EShaderLabBlendMode::Translucent: Material.BlendMode = BLEND_Translucent; break;
 	case EShaderLabBlendMode::Additive: Material.BlendMode = BLEND_Additive; break;
 	case EShaderLabBlendMode::Modulate: Material.BlendMode = BLEND_Modulate; break;
+	case EShaderLabBlendMode::AlphaComposite: Material.BlendMode = BLEND_AlphaComposite; break;
+	case EShaderLabBlendMode::AlphaHoldout: Material.BlendMode = BLEND_AlphaHoldout; break;
 	case EShaderLabBlendMode::Opaque:
 	default: Material.BlendMode = BLEND_Opaque; break;
 	}

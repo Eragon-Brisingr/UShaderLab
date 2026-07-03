@@ -32,6 +32,12 @@
 //   #include "/Project/Lib/DetailLib.uslfunc"
 #define SL_IMPORT(...)
 
+// Material Parameter Collection read. Precedes a `floatN <Name>;` declaration; reads a global MPC value
+// (not a per-instance knob). Path is the collection asset; optional Parameter overrides the in-collection name.
+//   SL_COLLECTION(Path = "/Game/MPC/MPC_Weather", Parameter = "WindVector")
+//   float3 WindVector;
+#define SL_COLLECTION(...)
+
 // Library function (`.uslfunc` files only). Precedes a normal HLSL function; it may use UE_ intrinsics,
 // reference the library's own properties, and call other library functions.
 //   SL_FUNCTION()
@@ -39,20 +45,40 @@
 #define SL_FUNCTION(...)
 
 // Pixel/vertex entry points. Precede a `void Name(inout F... X) { ... }` (Vertex takes FShaderLabVertex).
+// Optional material context: to call the UE_Transform* helpers (which need the material `Parameters`), add
+// a leading `FMaterialPixelParameters Parameters` (pixel entries) or `FMaterialVertexParameters Parameters`
+// (SL_VERTEX) BEFORE the output-struct parameter, named literally `Parameters`, e.g.
+//   SL_SURFACE() void Surface(FMaterialPixelParameters Parameters, inout FShaderLabSurface S) { ... }
 #define SL_SURFACE(...)
 #define SL_POSTPROCESS(...)
 #define SL_UI(...)
 #define SL_VERTEX(...)
 
+// Additional Substrate BSDF entries. Each precedes a `void Name(inout F<Bsdf> X) { ... }` whose output struct
+// is the matching FShaderLab<Bsdf> (see ShaderLabCommon.ush). Used either as the sole entry (whole material =
+// that BSDF) or as a named block referenced by SL_FRONTMATERIAL. Composition legality is enforced by the
+// builder (mirroring Substrate's operator allow-lists). SL_VOLUME requires Domain = Volume; SL_LIGHTFUNCTION
+// requires Domain = LightFunction; the rest are Surface-domain BSDFs.
+#define SL_UNLIT(...)          // void Name(inout FShaderLabUnlit U)
+#define SL_HAIR(...)           // void Name(inout FShaderLabHair H)
+#define SL_EYE(...)            // void Name(inout FShaderLabEye E)
+#define SL_WATER(...)          // void Name(inout FShaderLabWater W)
+#define SL_CLEARCOAT(...)      // void Name(inout FShaderLabClearCoat C)
+#define SL_TOON(...)           // void Name(inout FShaderLabToon T)
+#define SL_VOLUME(...)         // void Name(inout FShaderLabVolume V)   — Domain = Volume
+#define SL_LIGHTFUNCTION(...)  // void Name(inout FShaderLabLightFunction L)  — Domain = LightFunction
+
 // Multi-slab building blocks.
-#define SL_SLAB(...)              // precedes `void Name(inout FShaderLabSurface S) { ... }`
-#define SL_VALUE(...)             // precedes `float Name() { return <float>; }`
+#define SL_SLAB(...)              // precedes `void Name([FMaterialPixelParameters Parameters,] inout FShaderLabSurface S) { ... }`
+#define SL_VALUE(...)             // precedes `float Name([FMaterialPixelParameters Parameters]) { return <float>; }`
 #define SL_FRONTMATERIAL(...)     // standalone: SL_FRONTMATERIAL(VerticalLayer(Coat, Metal, Thickness))
 #define SL_OPACITY(...)           // standalone: SL_OPACITY(SomeValueName)
 #define SL_OPACITY_MASK(...)      // standalone: SL_OPACITY_MASK(SomeValueName)
+#define SL_REFRACTION(...)        // standalone: SL_REFRACTION(SomeValueName)  — feeds the material Refraction pin
+#define SL_PIXEL_DEPTH_OFFSET(...)// standalone: SL_PIXEL_DEPTH_OFFSET(SomeValueName) — feeds the material PixelDepthOffset pin
 
-// Vertex Interpolator: precedes `floatN Name() { return <vertex-frequency HLSL>; }` — a value computed
-// per-vertex and interpolated to the pixel shader (backed by a UMaterialExpressionVertexInterpolator).
+// Vertex Interpolator: precedes `floatN Name([FMaterialVertexParameters Parameters]) { return <vertex HLSL>; }`
+// — a value computed per-vertex and interpolated to the pixel shader (backed by a UMaterialExpressionVertexInterpolator).
 // Read it in a pixel body with `UE_Interpolator(Name)`, or use a scalar one as a topology mix factor.
 #define SL_INTERPOLATOR(...)
 
@@ -70,7 +96,10 @@
 //   SL_SETTINGS : Domain, BlendMode, TwoSided, OpacityMaskClipValue, <reflection-allowlist keys...>
 //                 Domain    = Surface | PostProcess | UI | Decal
 //                 BlendMode = Opaque | Masked | Translucent | Additive | Modulate
-//   SL_PROPERTY : DisplayName, Category, SortPriority, Range (Scalar only), DefaultTexture (textures only)
+//   SL_PROPERTY : Category, SortPriority, DefaultTexture (textures only),
+//                 ClampMin / ClampMax (Scalar slider bounds; each independent),
+//                 CustomPrimitiveData = <index> (Scalar/Vector only; per-instance via Custom Primitive Data;
+//                                                mutually exclusive with ClampMin/ClampMax)
 //
 // Topology operators (used inside SL_FRONTMATERIAL):
 //   VerticalLayer(Top, Base, Thickness) | HorizontalMix(Background, Foreground, Mix)

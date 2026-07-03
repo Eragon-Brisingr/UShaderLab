@@ -21,8 +21,19 @@ enum class EShaderLabPropertyType : uint8
 	Vector,
 	Texture2D,
 	TextureCube,
+	Texture2DArray,
+	Texture3D,        // volume texture
+	TextureCubeArray,
 	StaticBool,
 };
+
+/** True for any texture-object property type (2D/Cube/2DArray/3D/CubeArray). */
+inline bool ShaderLabIsTextureType(EShaderLabPropertyType T)
+{
+	return T == EShaderLabPropertyType::Texture2D || T == EShaderLabPropertyType::TextureCube
+		|| T == EShaderLabPropertyType::Texture2DArray || T == EShaderLabPropertyType::Texture3D
+		|| T == EShaderLabPropertyType::TextureCubeArray;
+}
 
 enum class EShaderLabDomain : uint8
 {
@@ -30,6 +41,8 @@ enum class EShaderLabDomain : uint8
 	PostProcess,
 	UI,
 	Decal,
+	Volume,        // MD_Volume — volumetric fog/cloud materials; requires an SL_VOLUME entry
+	LightFunction, // MD_LightFunction — light gobo/pattern; requires an SL_LIGHTFUNCTION entry
 };
 
 /** Which single pixel-entry a shader declared (when bHasSurface). Selects the output struct + wiring. */
@@ -40,6 +53,26 @@ enum class EShaderLabEntry : uint8
 	UI,           // FShaderLabUI -> EmissiveColor/Opacity
 };
 
+/**
+ * Which Substrate BSDF a named block (`FShaderLabSlab`) or single-entry sugar builds. Slab is the classic
+ * composable path (SL_SURFACE / SL_SLAB); the others are dedicated BSDFs (SL_UNLIT/HAIR/EYE/WATER/CLEARCOAT/
+ * TOON/VOLUME/LIGHTFUNCTION). Each maps to a concrete UMaterialExpressionSubstrate*BSDF node + output struct.
+ * The graph builder keys a per-BSDF descriptor table on this. Composition legality (which types may feed which
+ * topology operator) is validated by FShaderLabModel::ValidateTopology mirroring the engine allow-lists.
+ */
+enum class EShaderLabBsdfType : uint8
+{
+	Slab,          // FShaderLabSurface       -> UMaterialExpressionSubstrateSlabBSDF
+	Unlit,         // FShaderLabUnlit         -> UMaterialExpressionSubstrateUnlitBSDF
+	Hair,          // FShaderLabHair          -> UMaterialExpressionSubstrateHairBSDF
+	Eye,           // FShaderLabEye           -> UMaterialExpressionSubstrateEyeBSDF
+	Water,         // FShaderLabWater         -> UMaterialExpressionSubstrateSingleLayerWaterBSDF
+	Volume,        // FShaderLabVolume        -> UMaterialExpressionSubstrateVolumetricFogCloudBSDF
+	ClearCoat,     // FShaderLabClearCoat     -> UMaterialExpressionSubstrateSimpleClearCoatBSDF
+	Toon,          // FShaderLabToon          -> UMaterialExpressionSubstrateToonBSDF
+	LightFunction, // FShaderLabLightFunction -> UMaterialExpressionSubstrateLightFunction
+};
+
 enum class EShaderLabBlendMode : uint8
 {
 	Opaque,
@@ -47,6 +80,8 @@ enum class EShaderLabBlendMode : uint8
 	Translucent,
 	Additive,
 	Modulate,
+	AlphaComposite, // BLEND_AlphaComposite — premultiplied alpha
+	AlphaHoldout,   // BLEND_AlphaHoldout
 };
 
 /** A single declared shader property -> becomes a standard UE material parameter. */
@@ -55,14 +90,23 @@ struct USHADERLAB_API FShaderLabProperty
 	FName Name;
 	EShaderLabPropertyType Type = EShaderLabPropertyType::Scalar;
 
-	FString DisplayName;
 	FString Group;
 	int32 SortPriority = 0;
 
-	/** Range(min,max) meta — only meaningful for Scalar. */
-	bool bHasRange = false;
-	float RangeMin = 0.0f;
-	float RangeMax = 1.0f;
+	/** ClampMin/ClampMax slider bounds (UE UPROPERTY style) — only meaningful for Scalar. Each is
+	 *  independent; a set field maps to the ScalarParameter's SliderMin/SliderMax respectively. */
+	bool bHasClampMin = false;
+	float ClampMin = 0.0f;
+	bool bHasClampMax = false;
+	float ClampMax = 1.0f;
+
+	/**
+	 * bUseCustomPrimitiveData: read this parameter from the component's Custom Primitive Data instead of a
+	 * material uniform (per-instance data without a Material Instance). Only Scalar/Vector support it in UE.
+	 * PrimitiveDataIndex is the mandatory, author-specified float slot (Scalar uses 1 float, Vector uses 4).
+	 */
+	bool bUseCustomPrimitiveData = false;
+	int32 PrimitiveDataIndex = INDEX_NONE;
 
 	// Defaults (only the field matching Type is meaningful).
 	float ScalarDefault = 0.0f;
@@ -70,6 +114,20 @@ struct USHADERLAB_API FShaderLabProperty
 	/** Built-in texture token ("white"/"black"/"normal"/"grey") or an asset path. */
 	FString TextureDefault;
 	bool bStaticBoolDefault = false;
+};
+
+/**
+ * A `SL_COLLECTION(Path="...", [Parameter="..."]) floatN <Name>;` declaration: a read of a Material Parameter
+ * Collection (MPC) value. Unlike SL_PROPERTY it is NOT a per-instance knob — it reads a global collection
+ * value (UMaterialExpressionCollectionParameter). Type (Scalar/Color/Vector) is inferred from the HLSL type.
+ */
+struct USHADERLAB_API FShaderLabCollectionParam
+{
+	FName Name;                 // in-HLSL identifier the body references
+	FString CollectionPath;     // asset path of the UMaterialParameterCollection
+	FName ParameterName;        // parameter name within the collection (defaults to Name)
+	EShaderLabPropertyType Type = EShaderLabPropertyType::Scalar; // Scalar / Color / Vector
+	int32 Line = 0;
 };
 
 /** A parameter in a `Surface(...)`/`Vertex(...)` entry-point signature. */
@@ -80,14 +138,34 @@ struct USHADERLAB_API FShaderLabEntryParam
 	bool bInout = false;
 };
 
-/** A named `Slab <Name>(inout FShaderLabSurface S){...}` block in a multi-slab shader. */
+/**
+ * Non-pin BSDF node modifiers set via marker specifiers (SL_SURFACE/SL_SLAB(...), etc.): asset references and
+ * enum selectors that are node properties, not connectable float pins. Empty/None means "leave the node default".
+ * SubsurfaceProfile/SpecularProfile apply to Slab (SubsurfaceProfile also to Eye); ToonProfile applies to Toon;
+ * SubSurfaceType (Slab) is one of None/Wrap/TwoSidedWrap/Diffusion/SimpleVolume.
+ */
+struct USHADERLAB_API FShaderLabBsdfModifiers
+{
+	FString SubsurfaceProfilePath;
+	FString SpecularProfilePath;
+	FString ToonProfilePath;
+	FString SubSurfaceType; // enum token; empty = leave default
+};
+
+/**
+ * A named BSDF block in a multi-slab / multi-BSDF shader, e.g. `SL_SLAB() void <Name>(inout FShaderLabSurface S){...}`
+ * or `SL_HAIR() void <Name>(inout FShaderLabHair H){...}`. BsdfType (set by the marker) selects the engine node
+ * and output struct; the graph builder keys its per-BSDF descriptor table on it.
+ */
 struct USHADERLAB_API FShaderLabSlab
 {
 	FName Name;
+	EShaderLabBsdfType BsdfType = EShaderLabBsdfType::Slab;
 	/** Name of the inout output-struct parameter (e.g. "S"). */
 	FString OutParamName;
 	FString Body;
 	int32 BodyLine = 0;
+	FShaderLabBsdfModifiers Modifiers;
 };
 
 /** A named `Value <Name>(){ return <float HLSL>; }` block, used as a topology mix factor. */
@@ -190,6 +268,8 @@ struct USHADERLAB_API FShaderLabTopoNode
 	int32 ChildB = INDEX_NONE;     // second material input (binary ops)
 	bool bHasFactor = false;
 	FShaderLabFactor Factor;       // for VerticalLayer/HorizontalMix/Weight/Select
+	/** 1-based source line of this operator/leaf token inside SL_FRONTMATERIAL, for composition-error mapping. */
+	int32 SourceLine = 0;
 };
 
 struct USHADERLAB_API FShaderLabSettings
@@ -227,6 +307,8 @@ struct USHADERLAB_API FShaderLabModel
 	TArray<TPair<FString, FString>> RawSettings;
 
 	TArray<FShaderLabProperty> Properties;
+	/** Material Parameter Collection reads (SL_COLLECTION). Global values, not per-instance knobs. */
+	TArray<FShaderLabCollectionParam> Collections;
 	TArray<FString> Includes;
 
 	/**
@@ -258,15 +340,19 @@ struct USHADERLAB_API FShaderLabModel
 	bool bHasSurface = false;
 	/** Which single pixel-entry was declared (valid when bHasSurface). */
 	EShaderLabEntry SurfaceEntry = EShaderLabEntry::Surface;
+	/** BSDF node modifiers from SL_SURFACE(...) specifiers (only meaningful for the Surface entry). */
+	FShaderLabBsdfModifiers SurfaceModifiers;
 
 	// Multi-slab topology (used when !bHasSurface).
 	TArray<FShaderLabSlab> Slabs;
 	TArray<FShaderLabValue> Values;
 	TArray<FShaderLabTopoNode> Topology;
 	int32 TopologyRoot = INDEX_NONE;
-	/** Optional material-level outputs (multi-slab): names of Value blocks feeding Opacity/OpacityMask. */
+	/** Optional material-level outputs (multi-slab): names of Value blocks feeding Opacity/OpacityMask/Refraction/PDO. */
 	FName OpacityValueName;
 	FName OpacityMaskValueName;
+	FName RefractionValueName;
+	FName PixelDepthOffsetValueName;
 
 	// Vertex stage (optional).
 	bool bHasVertex = false;
@@ -291,4 +377,12 @@ struct USHADERLAB_API FShaderLabModel
 
 	/** True if any property is a StaticBool (drives shader-map permutation count). */
 	bool HasStaticSwitches() const;
+
+	/**
+	 * Validate the FrontMaterial topology against the Substrate operator BSDF-type allow-lists (mirrors the
+	 * engine's SubstrateTranslatorCommon allow-lists): VerticalLayer/HorizontalMix/Add accept only Slab; Weight
+	 * accepts Unlit/Slab/Toon; Select accepts Slab/Hair/Eye/Toon. On an illegal combination, appends an error
+	 * mapped to the offending operator's .usl line. Returns true when the topology is legal (or empty).
+	 */
+	bool ValidateTopology(TArray<FString>& OutErrors) const;
 };
