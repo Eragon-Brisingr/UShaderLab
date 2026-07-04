@@ -4,11 +4,86 @@
 
 #include "Engine/EngineTypes.h"
 #include "MaterialDomain.h"
+#include "MaterialCachedData.h"
+#include "MaterialTypes.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialInterface.h"
 #include "ShaderLabModel.h"
 #include "ShaderLabSettingsApplier.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogShaderLabRuntime, Log, All);
+
+#if !WITH_EDITOR
+namespace ShaderLabRuntime_Private
+{
+	// --- Cooked-runtime shell "connected property" mask (general mechanism; see AIDoc §2.8) ---
+	//
+	// The base material is a never-rendered, memory-only shell rebuilt at runtime from the .usl WITHOUT an
+	// expression graph (ApplySettings only). So its FMaterialCachedExpressionData is null and
+	// GetCachedExpressionData() falls back to the shared FMaterialCachedExpressionData::EmptyData -> every
+	// runtime query of "is material property X connected" on the shell answers false. That is normally harmless
+	// (instances render from their own baked shader map), but the engine's DEFERRED DECAL path is different: it
+	// asks the SHELL `IsPropertyConnected(MP_*)` at draw time (DecalRenderingCommon::ComputeDecalBlendDesc) to
+	// decide which GBuffer channels the decal writes — an empty mask yields a None descriptor and the decal is
+	// silently not drawn (works in-editor, where the shell has the full graph; fails cooked/-game). More domains
+	// could hit the same class of runtime connectivity query in future.
+	//
+	// Fix: give the shell its OWN cached data whose PropertyConnectedMask reflects what the .usl body actually
+	// writes, derived from the model (no graph needed). CachedExpressionData is a protected UMaterialInterface
+	// member (a TUniquePtr, not a UPROPERTY, so unreachable via FProperty reflection); we reach it with a tiny
+	// `using`-re-exposing access lens. This touches only that one data member (identical layout, no added
+	// members/vtable), needs zero engine changes, and leaves the shell an ordinary UMaterial.
+	struct FCachedExprLens : public UMaterial
+	{
+		using UMaterialInterface::CachedExpressionData;
+	};
+
+	// Output-struct member access in a body ("S.<Field>") -> the EMaterialProperty it feeds. Extensible: add a
+	// row when a new output field needs to be reflected into the shell's runtime connectivity.
+	struct FFieldToProperty { const TCHAR* Field; EMaterialProperty Property; };
+	static const FFieldToProperty GFieldToProperty[] = {
+		{ TEXT(".DiffuseAlbedo"),    MP_DiffuseColor },   // Substrate Slab albedo/F0 parameterization
+		{ TEXT(".F0"),               MP_SpecularColor },
+		{ TEXT(".Normal"),           MP_Normal },
+		{ TEXT(".Roughness"),        MP_Roughness },
+		{ TEXT(".Metallic"),         MP_Metallic },
+		{ TEXT(".Specular"),         MP_Specular },
+		{ TEXT(".EmissiveColor"),    MP_EmissiveColor },
+		{ TEXT(".Color"),            MP_EmissiveColor },  // PostProcess / UI emissive output
+		{ TEXT(".Opacity"),          MP_Opacity },
+		{ TEXT(".OpacityMask"),      MP_OpacityMask },
+		{ TEXT(".AmbientOcclusion"), MP_AmbientOcclusion },
+	};
+
+	static void PopulateShellConnectivity(UMaterial& Shell, const FShaderLabModel& Model)
+	{
+		// A property is "connected" if any pixel body (single Surface or the named Slabs) writes its field.
+		auto BodyWrites = [&Model](const TCHAR* Field) -> bool
+		{
+			if (Model.SurfaceBody.Contains(Field)) { return true; }
+			for (const FShaderLabSlab& Slab : Model.Slabs) { if (Slab.Body.Contains(Field)) { return true; } }
+			return false;
+		};
+
+		FCachedExprLens& Lens = static_cast<FCachedExprLens&>(Shell);
+		Lens.CachedExpressionData = MakeUnique<FMaterialCachedExpressionData>(FMaterialCachedExpressionData::EmptyData);
+		FMaterialCachedExpressionData& Data = *Lens.CachedExpressionData;
+
+		bool bAny = false;
+		for (const FFieldToProperty& Map : GFieldToProperty)
+		{
+			if (BodyWrites(Map.Field)) { Data.SetPropertyConnected(Map.Property); bAny = true; }
+		}
+		// Deferred decals hard-fail on an empty descriptor (whole decal dropped); guarantee a minimal non-empty
+		// mask for the Decal domain even if field detection missed everything (e.g. body writes via a helper).
+		if (!bAny && Model.Settings.Domain == EShaderLabDomain::Decal)
+		{
+			Data.SetPropertyConnected(MP_DiffuseColor);
+			Data.SetPropertyConnected(MP_Normal);
+		}
+	}
+}
+#endif // !WITH_EDITOR
 
 void FShaderLabRuntimeBuilder::ApplySettings(UMaterial& Material, const FShaderLabModel& Model)
 {
@@ -46,4 +121,11 @@ void FShaderLabRuntimeBuilder::ApplySettings(UMaterial& Material, const FShaderL
 	{
 		UE_LOG(LogShaderLabRuntime, Error, TEXT("ShaderLab runtime settings '%s': %s"), *Model.ShaderName, *Error);
 	}
+
+#if !WITH_EDITOR
+	// Reflect the body's written properties into the shell's connectivity mask so runtime queries on the shell
+	// (notably deferred-decal GBuffer-channel selection) are correct even though the shell has no graph. See the
+	// mechanism comment above / AIDoc §2.8. Editor keeps the engine's graph-derived cached data untouched.
+	ShaderLabRuntime_Private::PopulateShellConnectivity(Material, Model);
+#endif
 }

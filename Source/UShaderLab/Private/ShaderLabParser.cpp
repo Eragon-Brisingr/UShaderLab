@@ -514,7 +514,7 @@ using namespace ShaderLabParser_Private;
 namespace
 {
 	/** Read `<retType> <name> ( <sig> ) { <body> }` after a marker macro. Returns false on error. */
-	bool ParseAnnotatedFunction(FScanner& S, FString& OutName, FString& OutSigInner, FString& OutBody, int32& OutBodyLine)
+	bool ParseAnnotatedFunction(FScanner& S, FString& OutName, FString& OutSigInner, FString& OutBody, int32& OutBodyLine, FString* OutRetType = nullptr)
 	{
 		FString RetType;
 		if (!S.ReadIdentifier(RetType))
@@ -522,6 +522,7 @@ namespace
 			S.Error(TEXT("Expected a function declaration after the ShaderLab marker"));
 			return false;
 		}
+		if (OutRetType) { *OutRetType = RetType; }
 		if (!S.ReadIdentifier(OutName))
 		{
 			S.Error(TEXT("Expected a function name"));
@@ -738,6 +739,24 @@ namespace
 			Prop.bUseCustomPrimitiveData = true;
 			Prop.PrimitiveDataIndex = FCString::Atoi(*Value);
 		}
+		else if (Key == TEXT("SamplerType"))
+		{
+			// Only valid on a texture property, and only a non-virtual token (Virtual* -> use SL_VTSAMPLE).
+			const FString Token = Value.TrimQuotes();
+			static const TCHAR* const Allowed[] = {
+				TEXT("Color"), TEXT("LinearColor"), TEXT("Grayscale"), TEXT("LinearGrayscale"),
+				TEXT("Alpha"), TEXT("Normal"), TEXT("Masks"), TEXT("DistanceFieldFont"), TEXT("Data"),
+			};
+			bool bOk = false;
+			for (const TCHAR* A : Allowed) { if (Token == A) { bOk = true; break; } }
+			if (!bOk)
+			{
+				S.Error(FString::Printf(TEXT("Property '%s' has invalid SamplerType '%s' (use Color/LinearColor/Normal/Grayscale/LinearGrayscale/Masks/Alpha/DistanceFieldFont/Data; Virtual* belongs to SL_VTSAMPLE)"),
+					*Prop.Name.ToString(), *Token), ErrLine, ErrCol);
+				return;
+			}
+			Prop.SamplerType = Token;
+		}
 		else
 		{
 			S.Error(FString::Printf(TEXT("Property '%s' has unknown specifier '%s'"), *Prop.Name.ToString(), *Key), ErrLine, ErrCol);
@@ -902,6 +921,12 @@ namespace
 				S.Error(FString::Printf(TEXT("Property '%s': ClampMin/ClampMax cannot be combined with CustomPrimitiveData"), *Prop.Name.ToString()), NameLine, NameCol);
 				return;
 			}
+		}
+		// SamplerType is only meaningful on a texture property.
+		if (!Prop.SamplerType.IsEmpty() && !ShaderLabIsTextureType(Prop.Type))
+		{
+			S.Error(FString::Printf(TEXT("Property '%s': SamplerType is only valid on a texture property"), *Prop.Name.ToString()), NameLine, NameCol);
+			return;
 		}
 		if (Model.FindProperty(Prop.Name) != nullptr)
 		{
@@ -1150,6 +1175,244 @@ namespace
 		Model.Collections.Add(MoveTemp(C));
 	}
 
+	/**
+	 * Parse a pre-sample `UV = <spec>` value: `TexCoord<N>` (a texcoord set), `World` (RVT only — derive from
+	 * world position), or a bare identifier naming an SL_VALUE float2 block (validated at build time, since the
+	 * block may be declared later in the file). Returns false (and reports) on a malformed spec.
+	 */
+	bool ParseUVSpec(FScanner& S, const FString& RawValue, bool bAllowWorld, const TCHAR* What, FShaderLabUV& Out)
+	{
+		const FString V = RawValue.TrimStartAndEnd().TrimQuotes();
+		if (V.StartsWith(TEXT("TexCoord")))
+		{
+			const FString IdxStr = V.Mid(8);
+			if (!IsNonNegativeInteger(IdxStr))
+			{
+				S.Error(FString::Printf(TEXT("%s: UV 'TexCoord<N>' expects a non-negative integer, got '%s'"), What, *V));
+				return false;
+			}
+			Out.Kind = FShaderLabUV::EKind::TexCoord;
+			Out.TexCoordIndex = FCString::Atoi(*IdxStr);
+			return true;
+		}
+		if (V == TEXT("World"))
+		{
+			if (!bAllowWorld)
+			{
+				S.Error(FString::Printf(TEXT("%s: UV = World is only valid for SL_RVTSAMPLE"), What));
+				return false;
+			}
+			Out.Kind = FShaderLabUV::EKind::World;
+			return true;
+		}
+		if (V.IsEmpty())
+		{
+			S.Error(FString::Printf(TEXT("%s: UV is empty (use TexCoord<N>, a float2 SL_VALUE block name%s)"), What, bAllowWorld ? TEXT(", or World") : TEXT("")));
+			return false;
+		}
+		Out.Kind = FShaderLabUV::EKind::ValueBlock;
+		Out.ValueBlockName = FName(*V);
+		return true;
+	}
+
+	/** SL_VTSAMPLE(DefaultTexture="...", [SamplerType=Virtual*], [UV=...]) float4 <Name>; — a streaming VT read. */
+	void ParseVTSample(FScanner& S, FShaderLabModel& Model)
+	{
+		FString Inner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
+		{
+			return;
+		}
+		FShaderLabVTSample VT;
+		bool bHasUV = false;
+		for (const FString& StmtRaw : SplitTopLevel(Inner, TEXT(',')))
+		{
+			const FString Stmt = StmtRaw.TrimStartAndEnd();
+			if (Stmt.IsEmpty()) { continue; }
+			FString Key, Value;
+			if (!Stmt.Split(TEXT("="), &Key, &Value))
+			{
+				S.Error(FString::Printf(TEXT("Malformed SL_VTSAMPLE specifier '%s' (expected Key = Value)"), *Stmt));
+				return;
+			}
+			Key = Key.TrimStartAndEnd();
+			Value = Value.TrimStartAndEnd();
+			if (Key == TEXT("DefaultTexture")) { VT.DefaultTexture = Value.TrimQuotes(); }
+			else if (Key == TEXT("SamplerType"))
+			{
+				const FString Token = Value.TrimQuotes();
+				static const TCHAR* const Virtuals[] = {
+					TEXT("VirtualColor"), TEXT("VirtualGrayscale"), TEXT("VirtualAlpha"), TEXT("VirtualNormal"),
+					TEXT("VirtualMasks"), TEXT("VirtualLinearColor"), TEXT("VirtualLinearGrayscale"),
+				};
+				bool bOk = false;
+				for (const TCHAR* A : Virtuals) { if (Token == A) { bOk = true; break; } }
+				if (!bOk)
+				{
+					S.Error(FString::Printf(TEXT("SL_VTSAMPLE SamplerType must be a Virtual* type (VirtualColor/VirtualNormal/...), got '%s'"), *Token));
+					return;
+				}
+				VT.SamplerType = Token;
+			}
+			else if (Key == TEXT("UV")) { if (!ParseUVSpec(S, Value, /*bAllowWorld*/ false, TEXT("SL_VTSAMPLE"), VT.UV)) { return; } bHasUV = true; }
+			else { S.Error(FString::Printf(TEXT("SL_VTSAMPLE has unknown specifier '%s' (use DefaultTexture / SamplerType / UV)"), *Key)); return; }
+		}
+		if (!bHasUV) { VT.UV.Kind = FShaderLabUV::EKind::TexCoord; VT.UV.TexCoordIndex = 0; }
+
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+		FString TypeTok;
+		if (!S.ReadIdentifier(TypeTok) || TypeTok != TEXT("float4"))
+		{
+			S.Error(TEXT("SL_VTSAMPLE must be followed by a `float4 <Name>;` declaration"), DeclLine, DeclCol);
+			return;
+		}
+		FString Name;
+		if (!S.ReadIdentifier(Name))
+		{
+			S.Error(TEXT("SL_VTSAMPLE declaration is missing a name"), DeclLine, DeclCol);
+			return;
+		}
+		if (!S.Expect(TEXT(';'), TEXT("after an SL_VTSAMPLE declaration")))
+		{
+			return;
+		}
+		VT.Name = FName(*Name);
+		VT.Line = DeclLine;
+		if (Model.VTSamples.ContainsByPredicate([&VT](const FShaderLabVTSample& E) { return E.Name == VT.Name; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate SL_VTSAMPLE name '%s'"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		Model.VTSamples.Add(MoveTemp(VT));
+	}
+
+	/** SL_RVTSAMPLE(VirtualTexture="...", MaterialType=..., [UV=...]) FShaderLabRVT <Name>; — a Runtime VT read. */
+	void ParseRVTSample(FScanner& S, FShaderLabModel& Model)
+	{
+		FString Inner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
+		{
+			return;
+		}
+		FShaderLabRVTSample RVT;
+		bool bHasUV = false;
+		for (const FString& StmtRaw : SplitTopLevel(Inner, TEXT(',')))
+		{
+			const FString Stmt = StmtRaw.TrimStartAndEnd();
+			if (Stmt.IsEmpty()) { continue; }
+			FString Key, Value;
+			if (!Stmt.Split(TEXT("="), &Key, &Value))
+			{
+				S.Error(FString::Printf(TEXT("Malformed SL_RVTSAMPLE specifier '%s' (expected Key = Value)"), *Stmt));
+				return;
+			}
+			Key = Key.TrimStartAndEnd();
+			Value = Value.TrimStartAndEnd();
+			if (Key == TEXT("VirtualTexture")) { RVT.VirtualTexture = Value.TrimQuotes(); }
+			else if (Key == TEXT("MaterialType"))
+			{
+				const FString Token = Value.TrimQuotes();
+				static const TCHAR* const Types[] = {
+					TEXT("BaseColor"), TEXT("Mask4"), TEXT("BaseColor_Normal_Roughness"),
+					TEXT("BaseColor_Normal_Specular"), TEXT("BaseColor_Normal_Specular_YCoCg"),
+					TEXT("BaseColor_Normal_Specular_Mask_YCoCg"), TEXT("WorldHeight"), TEXT("Displacement"),
+				};
+				bool bOk = false;
+				for (const TCHAR* A : Types) { if (Token == A) { bOk = true; break; } }
+				if (!bOk)
+				{
+					S.Error(FString::Printf(TEXT("SL_RVTSAMPLE MaterialType '%s' is not a valid ERuntimeVirtualTextureMaterialType"), *Token));
+					return;
+				}
+				RVT.MaterialType = Token;
+			}
+			else if (Key == TEXT("UV")) { if (!ParseUVSpec(S, Value, /*bAllowWorld*/ true, TEXT("SL_RVTSAMPLE"), RVT.UV)) { return; } bHasUV = true; }
+			else { S.Error(FString::Printf(TEXT("SL_RVTSAMPLE has unknown specifier '%s' (use VirtualTexture / MaterialType / UV)"), *Key)); return; }
+		}
+		if (!bHasUV) { RVT.UV.Kind = FShaderLabUV::EKind::World; }
+
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+		FString TypeTok;
+		if (!S.ReadIdentifier(TypeTok) || TypeTok != TEXT("FShaderLabRVT"))
+		{
+			S.Error(TEXT("SL_RVTSAMPLE must be followed by an `FShaderLabRVT <Name>;` declaration"), DeclLine, DeclCol);
+			return;
+		}
+		FString Name;
+		if (!S.ReadIdentifier(Name))
+		{
+			S.Error(TEXT("SL_RVTSAMPLE declaration is missing a name"), DeclLine, DeclCol);
+			return;
+		}
+		if (!S.Expect(TEXT(';'), TEXT("after an SL_RVTSAMPLE declaration")))
+		{
+			return;
+		}
+		if (RVT.MaterialType.IsEmpty())
+		{
+			S.Error(FString::Printf(TEXT("SL_RVTSAMPLE '%s' requires MaterialType = <ERuntimeVirtualTextureMaterialType>"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		RVT.Name = FName(*Name);
+		RVT.Line = DeclLine;
+		if (Model.RVTSamples.ContainsByPredicate([&RVT](const FShaderLabRVTSample& E) { return E.Name == RVT.Name; }))
+		{
+			S.Error(FString::Printf(TEXT("Duplicate SL_RVTSAMPLE name '%s'"), *Name), DeclLine, DeclCol);
+			return;
+		}
+		Model.RVTSamples.Add(MoveTemp(RVT));
+	}
+
+	/** SL_RVTOUTPUT() void <Name>(inout FShaderLabRVTOutput O){...} — write channels into a Runtime VT. */
+	void ParseRVTOutput(FScanner& S, FShaderLabModel& Model)
+	{
+		FString SpecInner;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), SpecInner))
+		{
+			return;
+		}
+		if (!SpecInner.TrimStartAndEnd().IsEmpty())
+		{
+			S.Error(TEXT("SL_RVTOUTPUT takes no specifiers"));
+			return;
+		}
+		if (Model.bHasRVTOutput)
+		{
+			S.Error(TEXT("A shader may declare only one SL_RVTOUTPUT block"));
+			return;
+		}
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
+		{
+			return;
+		}
+		TArray<FShaderLabEntryParam> Params;
+		if (!ParseEntryParams(SigInner, Params) || Params.Num() < 1)
+		{
+			S.Error(TEXT("SL_RVTOUTPUT must take an (inout FShaderLabRVTOutput) parameter"), DeclLine, DeclCol);
+			return;
+		}
+		if (!ValidateBodyParameters(S, Params, Body, TEXT("FMaterialPixelParameters"), /*bRequireStruct*/ true,
+			TEXT("SL_RVTOUTPUT"), DeclLine, DeclCol))
+		{
+			return;
+		}
+		if (Params.Last().Type != TEXT("FShaderLabRVTOutput"))
+		{
+			S.Error(FString::Printf(TEXT("SL_RVTOUTPUT must take an (inout FShaderLabRVTOutput), got '%s'"), *Params.Last().Type), DeclLine, DeclCol);
+			return;
+		}
+		Model.bHasRVTOutput = true;
+		Model.RVTOutputParamName = Params.Last().Name;
+		Model.RVTOutputBody = MoveTemp(Body);
+		Model.RVTOutputBodyLine = BodyLine;
+	}
+
 	void ParseEntry(FScanner& S, FShaderLabModel& Model, const FString& Marker)
 	{
 		// SL_SURFACE(...) accepts BSDF modifier specifiers; the other entries take no args.
@@ -1285,10 +1548,16 @@ namespace
 		}
 		S.SkipTrivia();
 		const int32 DeclLine = S.Line, DeclCol = S.Column;
-		FString Name, SigInner, Body;
+		FString Name, SigInner, Body, RetType;
 		int32 BodyLine = 0;
-		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine, &RetType))
 		{
+			return;
+		}
+		// Scalar (float) blocks are mix factors / material outputs; a float2 block may serve as a pre-sample UV.
+		if (RetType != TEXT("float") && RetType != TEXT("float2"))
+		{
+			S.Error(FString::Printf(TEXT("SL_VALUE '%s' return type must be float or float2, got '%s'"), *Name, *RetType), DeclLine, DeclCol);
 			return;
 		}
 		TArray<FShaderLabEntryParam> Params;
@@ -1310,6 +1579,7 @@ namespace
 		}
 		FShaderLabValue Value;
 		Value.Name = ValueName;
+		Value.ReturnType = RetType;
 		Value.Body = MoveTemp(Body);
 		Value.BodyLine = BodyLine;
 		Model.Values.Add(MoveTemp(Value));
@@ -1748,6 +2018,21 @@ bool FShaderLabParser::Parse(
 		{
 			if (RejectInLibrary(TEXT("SL_COLLECTION"))) { return false; }
 			ParseCollection(S, OutModel);
+		}
+		else if (Token == TEXT("SL_VTSAMPLE"))
+		{
+			if (RejectInLibrary(TEXT("SL_VTSAMPLE"))) { return false; }
+			ParseVTSample(S, OutModel);
+		}
+		else if (Token == TEXT("SL_RVTSAMPLE"))
+		{
+			if (RejectInLibrary(TEXT("SL_RVTSAMPLE"))) { return false; }
+			ParseRVTSample(S, OutModel);
+		}
+		else if (Token == TEXT("SL_RVTOUTPUT"))
+		{
+			if (RejectInLibrary(TEXT("SL_RVTOUTPUT"))) { return false; }
+			ParseRVTOutput(S, OutModel);
 		}
 		else if (Token == TEXT("SL_SURFACE") || Token == TEXT("SL_POSTPROCESS") || Token == TEXT("SL_UI") || Token == TEXT("SL_VERTEX"))
 		{

@@ -38,6 +38,25 @@
 //   float3 WindVector;
 #define SL_COLLECTION(...)
 
+// Pre-sampled streaming Virtual Texture read. Precedes a `float4 <Name>;` declaration; the body uses <Name>
+// directly as the sampled color (a VT cannot be sampled inside a Custom node, so the graph builder samples it
+// with a real node and feeds the result in). SamplerType defaults to VirtualColor. UV selects the coordinate.
+//   SL_VTSAMPLE(DefaultTexture = "/Game/VT/T_Albedo", SamplerType = VirtualColor, UV = TexCoord0)
+//   float4 VTAlbedo;
+#define SL_VTSAMPLE(...)
+
+// Pre-sampled Runtime Virtual Texture read. Precedes an `FShaderLabRVT <Name>;` declaration; the body reads
+// channels via <Name>.BaseColor / .Normal / .Roughness / ... (see FShaderLabRVT in ShaderLabCommon.ush).
+// MaterialType selects the RVT layout; UV = World derives the coordinate from world position.
+//   SL_RVTSAMPLE(VirtualTexture = "/Game/RVT/RVT_Terrain", MaterialType = BaseColor_Normal_Roughness, UV = World)
+//   FShaderLabRVT Terrain;
+#define SL_RVTSAMPLE(...)
+
+// Runtime Virtual Texture WRITE. An additive output block (alongside the pixel entry) that fills the channels
+// written into an RVT when the mesh renders into it. Precedes a `void <Name>(inout FShaderLabRVTOutput O){...}`.
+//   SL_RVTOUTPUT() void RVTOutput(inout FShaderLabRVTOutput O) { O.BaseColor = ...; O.Normal = ...; }
+#define SL_RVTOUTPUT(...)
+
 // Library function (`.uslfunc` files only). Precedes a normal HLSL function; it may use UE_ intrinsics,
 // reference the library's own properties, and call other library functions.
 //   SL_FUNCTION()
@@ -97,9 +116,14 @@
 //                 Domain    = Surface | PostProcess | UI | Decal
 //                 BlendMode = Opaque | Masked | Translucent | Additive | Modulate
 //   SL_PROPERTY : Category, SortPriority, DefaultTexture (textures only),
+//                 SamplerType (textures only: Color|LinearColor|Normal|Grayscale|LinearGrayscale|Masks|Alpha|
+//                              DistanceFieldFont|Data; Virtual* is rejected — use SL_VTSAMPLE),
 //                 ClampMin / ClampMax (Scalar slider bounds; each independent),
 //                 CustomPrimitiveData = <index> (Scalar/Vector only; per-instance via Custom Primitive Data;
 //                                                mutually exclusive with ClampMin/ClampMax)
+//   SL_VTSAMPLE : DefaultTexture, SamplerType (Virtual* only; default VirtualColor), UV
+//   SL_RVTSAMPLE: VirtualTexture, MaterialType, UV
+//   UV (VT/RVT) : TexCoord<N> (a texcoord set) | <SL_VALUE float2 block name> | World (RVT only)
 //
 // Topology operators (used inside SL_FRONTMATERIAL):
 //   VerticalLayer(Top, Base, Thickness) | HorizontalMix(Background, Foreground, Mix)

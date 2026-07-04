@@ -114,6 +114,15 @@ struct USHADERLAB_API FShaderLabProperty
 	/** Built-in texture token ("white"/"black"/"normal"/"grey") or an asset path. */
 	FString TextureDefault;
 	bool bStaticBoolDefault = false;
+
+	/**
+	 * Optional SamplerType override for texture properties (SL_PROPERTY(SamplerType=...)). Empty = infer
+	 * (normal default token -> Normal, else Color). Stored as the engine token WITHOUT the SAMPLERTYPE_
+	 * prefix ("Color"/"LinearColor"/"Normal"/"Grayscale"/"LinearGrayscale"/"Masks"/"Alpha"/
+	 * "DistanceFieldFont"/"Data"). Virtual* tokens are rejected by the parser (use SL_VTSAMPLE). The graph
+	 * builder maps this to EMaterialSamplerType (kept as a string here to keep the model Engine-free).
+	 */
+	FString SamplerType;
 };
 
 /**
@@ -127,6 +136,52 @@ struct USHADERLAB_API FShaderLabCollectionParam
 	FString CollectionPath;     // asset path of the UMaterialParameterCollection
 	FName ParameterName;        // parameter name within the collection (defaults to Name)
 	EShaderLabPropertyType Type = EShaderLabPropertyType::Scalar; // Scalar / Color / Vector
+	int32 Line = 0;
+};
+
+/**
+ * The sampling coordinate for a pre-sampled VT/RVT read (SL_VTSAMPLE/SL_RVTSAMPLE `UV=...`). Because a
+ * virtual texture cannot be sampled inside an opaque Custom node, the graph builder builds a real sample
+ * node whose Coordinates pin is fed by this UV; the float4/struct result is then wired into the body.
+ *   TexCoord  : UE_TextureCoordinate(Index)              — a UMaterialExpressionTextureCoordinate node
+ *   ValueBlock: an SL_VALUE block returning float2        — computed per-pixel HLSL feeding Coordinates
+ *   World     : derive UV from world position (RVT only) — leaves Coordinates unconnected
+ */
+struct USHADERLAB_API FShaderLabUV
+{
+	enum class EKind : uint8 { TexCoord, ValueBlock, World };
+	EKind Kind = EKind::TexCoord;
+	int32 TexCoordIndex = 0;   // when Kind == TexCoord
+	FName ValueBlockName;      // when Kind == ValueBlock (references an SL_VALUE float2 block)
+};
+
+/**
+ * A `SL_VTSAMPLE(DefaultTexture="...", [SamplerType=Virtual*], UV=...) float4 <Name>;` declaration: a
+ * pre-sampled streaming Virtual Texture read. The graph builder builds a UMaterialExpressionTextureSample-
+ * Parameter2D (SamplerType = a Virtual* type) sampling at UV; its RGBA output is wired into the body as a
+ * plain float4 input named <Name>. The artist rebinds the streaming VT asset on the MIC (it is a parameter).
+ */
+struct USHADERLAB_API FShaderLabVTSample
+{
+	FName Name;                 // in-HLSL identifier the body references (as a float4)
+	FString DefaultTexture;     // asset path of the default streaming VT (empty = engine default)
+	FString SamplerType;        // Virtual* token WITHOUT prefix (default "VirtualColor")
+	FShaderLabUV UV;
+	int32 Line = 0;
+};
+
+/**
+ * A `SL_RVTSAMPLE(VirtualTexture="...", MaterialType=..., UV=...) FShaderLabRVT <Name>;` declaration: a
+ * pre-sampled Runtime Virtual Texture read. The graph builder builds a UMaterialExpressionRuntimeVirtual-
+ * TextureSampleParameter (MaterialType selects the layout/output pins) sampling at UV; each referenced
+ * `<Name>.<Member>` in the body is rewritten to a wired input carrying that output pin. RVT rebinds on MIC.
+ */
+struct USHADERLAB_API FShaderLabRVTSample
+{
+	FName Name;                 // struct-instance identifier the body reads members from
+	FString VirtualTexture;     // asset path of the default URuntimeVirtualTexture (empty = null, compiles to constants)
+	FString MaterialType;        // ERuntimeVirtualTextureMaterialType token (e.g. "BaseColor_Normal_Roughness")
+	FShaderLabUV UV;
 	int32 Line = 0;
 };
 
@@ -168,10 +223,15 @@ struct USHADERLAB_API FShaderLabSlab
 	FShaderLabBsdfModifiers Modifiers;
 };
 
-/** A named `Value <Name>(){ return <float HLSL>; }` block, used as a topology mix factor. */
+/**
+ * A named `SL_VALUE() floatN <Name>(){ return <HLSL>; }` block. Scalar (float) blocks are topology mix
+ * factors / material-level outputs; a float2 block may be referenced as a pre-sample UV (SL_VTSAMPLE/
+ * SL_RVTSAMPLE `UV=<Name>`). ReturnType defaults to "float" (validated by the parser: float or float2).
+ */
 struct USHADERLAB_API FShaderLabValue
 {
 	FName Name;
+	FString ReturnType = TEXT("float");
 	FString Body;
 	int32 BodyLine = 0;
 };
@@ -309,6 +369,10 @@ struct USHADERLAB_API FShaderLabModel
 	TArray<FShaderLabProperty> Properties;
 	/** Material Parameter Collection reads (SL_COLLECTION). Global values, not per-instance knobs. */
 	TArray<FShaderLabCollectionParam> Collections;
+	/** Pre-sampled streaming Virtual Texture reads (SL_VTSAMPLE). Each yields a float4 body input. */
+	TArray<FShaderLabVTSample> VTSamples;
+	/** Pre-sampled Runtime Virtual Texture reads (SL_RVTSAMPLE). Each yields an FShaderLabRVT struct. */
+	TArray<FShaderLabRVTSample> RVTSamples;
 	TArray<FString> Includes;
 
 	/**
@@ -353,6 +417,15 @@ struct USHADERLAB_API FShaderLabModel
 	FName OpacityMaskValueName;
 	FName RefractionValueName;
 	FName PixelDepthOffsetValueName;
+
+	// Runtime Virtual Texture write (optional): a `SL_RVTOUTPUT() void <Name>(inout FShaderLabRVTOutput O){...}`
+	// block that fills the channels written into an RVT. Additive alongside the pixel entry (the material still
+	// shades normally on the mesh); backed by a UMaterialExpressionRuntimeVirtualTextureOutput custom output.
+	bool bHasRVTOutput = false;
+	FString RVTOutputBody;
+	int32 RVTOutputBodyLine = 0;
+	/** Name of the inout FShaderLabRVTOutput parameter (e.g. "O"). */
+	FString RVTOutputParamName;
 
 	// Vertex stage (optional).
 	bool bHasVertex = false;

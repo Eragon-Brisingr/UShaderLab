@@ -344,3 +344,52 @@ FShaderLabVertex ShaderLabDefaultVertex()
 	V.CustomizedUV3 = float2(0, 0);
 	return V;
 }
+
+// Runtime Virtual Texture WRITE channels, filled by an SL_RVTOUTPUT() body. Mirrors the pins of
+// UMaterialExpressionRuntimeVirtualTextureOutput; the graph builder wires each written field to the
+// matching pin (unwritten fields keep the node's own default). Which fields the RVT actually stores is
+// governed by the RVT asset's material type, not this struct.
+struct FShaderLabRVTOutput
+{
+	float3 BaseColor;
+	float  Specular;
+	float  Roughness;
+	float3 Normal;
+	float  WorldHeight;
+	float  Opacity;
+	float  Mask;
+	float  Displacement;
+	float4 Mask4;
+};
+
+FShaderLabRVTOutput ShaderLabDefaultRVTOutput()
+{
+	FShaderLabRVTOutput O;
+	O.BaseColor = float3(0, 0, 0);
+	O.Specular = 0.5;
+	O.Roughness = 0.5;
+	O.Normal = float3(0, 0, 1);
+	O.WorldHeight = 0;
+	O.Opacity = 1;
+	O.Mask = 1;
+	O.Displacement = 0;
+	O.Mask4 = float4(0, 0, 0, 0);
+	return O;
+}
+
+#ifdef SHADERLAB_IDE
+// IDE-only: the result struct of an SL_RVTSAMPLE Runtime Virtual Texture READ. A body reads channels via
+// `<Name>.BaseColor` etc.; at real compile the graph builder rewrites those member accesses into wired
+// inputs carrying the RVT sample node's output pins, so this type never reaches the shader compiler.
+struct FShaderLabRVT
+{
+	float3 BaseColor;
+	float3 Normal;
+	float  Roughness;
+	float  Specular;
+	float  WorldHeight;
+	float  Mask;
+	float  Displacement;
+	float4 Mask4;
+};
+#endif // SHADERLAB_IDE
