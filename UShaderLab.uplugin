@@ -3,9 +3,9 @@
 	"Version": 1,
 	"VersionName": "1.0",
 	"FriendlyName": "UShaderLab",
-	"Description": "Unity-ShaderLab-like text DSL that builds in-memory Substrate materials.",
+	"Description": "HLSL-like text DSL that builds in-memory UMaterial.",
 	"Category": "Rendering",
-	"CreatedBy": "UShaderLab",
+	"CreatedBy": "DuoXu",
 	"CreatedByURL": "",
 	"DocsURL": "",
 	"MarketplaceURL": "",
@@ -24,5 +24,6 @@
 			"Type": "Editor",
 			"LoadingPhase": "Default"
 		}
-	]
+	],
+	"SupportURL": ""
 }
