@@ -41,9 +41,56 @@
 	#endif
 #endif
 
-// Surface description filled by the Surface(...) body. Defaults mirror the
-// UMaterialExpressionSubstrateSlabBSDF pin defaults so that fields the body does not
-// touch keep Substrate's native behavior.
+// A single Substrate Slab BSDF layer, filled by an SL_SLAB() body in a multi-slab shader. These 18 fields
+// mirror the pins of UMaterialExpressionSubstrateSlabBSDF one-for-one (name/order/type). A slab is only a
+// BSDF layer — material-level outputs (Opacity/Refraction/...) are NOT slab concerns: set them once per
+// material via an SL_MATERIAL() block (FShaderLabMaterialOutput). Defaults mirror the node's pin defaults.
+struct FShaderLabSlab
+{
+	float3 DiffuseAlbedo;
+	float3 F0;
+	float3 F90;
+	float  Roughness;
+	float  Anisotropy;
+	float3 Normal;
+	float3 Tangent;
+	float3 SSSMFP;
+	float  SSSMFPScale;
+	float  SSSPhaseAnisotropy;
+	float3 EmissiveColor;
+	float  SecondRoughness;
+	float  SecondRoughnessWeight;
+	float  FuzzRoughness;
+	float  FuzzAmount;
+	float3 FuzzColor;
+	float  GlintValue;
+	float2 GlintUV;
+};
+
+// Material-level (whole-material) pixel-stage outputs, filled by an SL_MATERIAL() block in a multi-slab
+// shader. Each field maps to a main-material-node pin (NOT a slab pin); which are active depends on the
+// material Domain/BlendMode (validated by the graph builder mirroring the engine's IsPropertyActive):
+//   Opacity          — translucency coverage (routed through a Substrate Weight over the material)
+//   OpacityMask      — Masked blend cutout
+//   Refraction       — scalar IOR (RefractionMethod = IndexOfRefraction); 1.0 = no bending
+//   PixelDepthOffset — world-unit depth push toward camera
+//   AmbientOcclusion — ambient occlusion (Lit)
+//   SurfaceThickness — thin-surface thickness in cm (only when the material is a thin surface)
+struct FShaderLabMaterialOutput
+{
+	float  Opacity;
+	float  OpacityMask;
+	float  Refraction;
+	float  PixelDepthOffset;
+	float  AmbientOcclusion;
+	float  SurfaceThickness;
+};
+
+// Simple single-entry surface, filled by the SL_SURFACE(...) body. It is the one-stop path: the 18 Slab
+// shading fields (== FShaderLabSlab) PLUS the material-level outputs (== FShaderLabMaterialOutput), so a
+// simple opaque/masked/translucent material can be written in one block. Multi-slab shaders instead split
+// these across SL_SLAB (FShaderLabSlab) + SL_MATERIAL (FShaderLabMaterialOutput). Slab-field defaults
+// mirror the SubstrateSlabBSDF pin defaults; material-output defaults mirror the main-node pin defaults.
 struct FShaderLabSurface
 {
 	float3 DiffuseAlbedo;
@@ -64,11 +111,13 @@ struct FShaderLabSurface
 	float3 FuzzColor;
 	float  GlintValue;
 	float2 GlintUV;
+	// Material-level outputs (single-Surface sugar). See FShaderLabMaterialOutput for pin semantics.
 	float  Opacity;
 	float  OpacityMask;
-	// Material-level outputs (single-Surface sugar): wired to the main node's Refraction / PixelDepthOffset pins.
-	float  Refraction;       // scalar IOR (RefractionMethod = IndexOfRefraction); 1.0 = no bending
-	float  PixelDepthOffset; // world-unit depth push toward camera
+	float  Refraction;
+	float  PixelDepthOffset;
+	float  AmbientOcclusion;
+	float  SurfaceThickness;
 };
 
 // --- Additional Substrate BSDF output structs. Each mirrors the pins of its engine BSDF node; the graph
@@ -283,10 +332,17 @@ struct FShaderLabVertex
 {
 	float3 WorldPositionOffset;
 	float  Displacement;
+	// Customized UVs 0-7 (mirrors the engine's 8 MP_CustomizedUVs slots). A written slot i requires
+	// SL_SETTINGS(NumCustomizedUVs = N) with N > i, otherwise the graph builder errors (writing a slot the
+	// material never allocates would silently pass through the raw vertex texcoord).
 	float2 CustomizedUV0;
 	float2 CustomizedUV1;
 	float2 CustomizedUV2;
 	float2 CustomizedUV3;
+	float2 CustomizedUV4;
+	float2 CustomizedUV5;
+	float2 CustomizedUV6;
+	float2 CustomizedUV7;
 };
 
 FShaderLabSurface ShaderLabDefaultSurface()
@@ -314,7 +370,45 @@ FShaderLabSurface ShaderLabDefaultSurface()
 	S.OpacityMask = 1;
 	S.Refraction = 1.0;
 	S.PixelDepthOffset = 0.0;
+	S.AmbientOcclusion = 1;
+	S.SurfaceThickness = 0.01; // SUBSTRATE_LAYER_DEFAULT_THICKNESS_CM
 	return S;
+}
+
+FShaderLabSlab ShaderLabDefaultSlab()
+{
+	FShaderLabSlab S;
+	S.DiffuseAlbedo = float3(0.18, 0.18, 0.18);
+	S.F0 = float3(0.04, 0.04, 0.04);
+	S.F90 = float3(1, 1, 1);
+	S.Roughness = 0.5;
+	S.Anisotropy = 0;
+	S.Normal = float3(0, 0, 1);
+	S.Tangent = float3(1, 0, 0);
+	S.SSSMFP = float3(0, 0, 0);
+	S.SSSMFPScale = 1;
+	S.SSSPhaseAnisotropy = 1;
+	S.EmissiveColor = float3(0, 0, 0);
+	S.SecondRoughness = 0.5;
+	S.SecondRoughnessWeight = 0;
+	S.FuzzRoughness = 0.5;
+	S.FuzzAmount = 0;
+	S.FuzzColor = float3(0, 0, 0);
+	S.GlintValue = 1;
+	S.GlintUV = float2(0, 0);
+	return S;
+}
+
+FShaderLabMaterialOutput ShaderLabDefaultMaterialOutput()
+{
+	FShaderLabMaterialOutput O;
+	O.Opacity = 1;
+	O.OpacityMask = 1;
+	O.Refraction = 1.0;
+	O.PixelDepthOffset = 0.0;
+	O.AmbientOcclusion = 1;
+	O.SurfaceThickness = 0.01; // SUBSTRATE_LAYER_DEFAULT_THICKNESS_CM
+	return O;
 }
 
 FShaderLabPostProcess ShaderLabDefaultPostProcess()
@@ -342,6 +436,10 @@ FShaderLabVertex ShaderLabDefaultVertex()
 	V.CustomizedUV1 = float2(0, 0);
 	V.CustomizedUV2 = float2(0, 0);
 	V.CustomizedUV3 = float2(0, 0);
+	V.CustomizedUV4 = float2(0, 0);
+	V.CustomizedUV5 = float2(0, 0);
+	V.CustomizedUV6 = float2(0, 0);
+	V.CustomizedUV7 = float2(0, 0);
 	return V;
 }
 

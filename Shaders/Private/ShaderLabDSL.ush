@@ -88,13 +88,17 @@
 #define SL_LIGHTFUNCTION(...)  // void Name(inout FShaderLabLightFunction L)  — Domain = LightFunction
 
 // Multi-slab building blocks.
-#define SL_SLAB(...)              // precedes `void Name([FMaterialPixelParameters Parameters,] inout FShaderLabSurface S) { ... }`
+#define SL_SLAB(...)              // precedes `void Name([FMaterialPixelParameters Parameters,] inout FShaderLabSlab S) { ... }`
 #define SL_VALUE(...)             // precedes `float Name([FMaterialPixelParameters Parameters]) { return <float>; }`
 #define SL_FRONTMATERIAL(...)     // standalone: SL_FRONTMATERIAL(VerticalLayer(Coat, Metal, Thickness))
-#define SL_OPACITY(...)           // standalone: SL_OPACITY(SomeValueName)
-#define SL_OPACITY_MASK(...)      // standalone: SL_OPACITY_MASK(SomeValueName)
-#define SL_REFRACTION(...)        // standalone: SL_REFRACTION(SomeValueName)  — feeds the material Refraction pin
-#define SL_PIXEL_DEPTH_OFFSET(...)// standalone: SL_PIXEL_DEPTH_OFFSET(SomeValueName) — feeds the material PixelDepthOffset pin
+
+// Material-level (whole-material) pixel-stage outputs for a multi-slab shader. Precedes a
+// `void Name([FMaterialPixelParameters Parameters,] inout FShaderLabMaterialOutput O) { ... }`. Writing the
+// fields it needs (O.Opacity / O.OpacityMask / O.Refraction / O.PixelDepthOffset / O.AmbientOcclusion /
+// O.SurfaceThickness) is the multi-slab counterpart of setting S.<field> in a single SL_SURFACE: one Custom
+// node feeds all of them (shared computation). At most one per shader; not allowed together with SL_SURFACE
+// (a single Surface already carries these fields).
+#define SL_MATERIAL(...)          // precedes `void Name([FMaterialPixelParameters Parameters,] inout FShaderLabMaterialOutput O) { ... }`
 
 // Vertex Interpolator: precedes `floatN Name([FMaterialVertexParameters Parameters]) { return <vertex HLSL>; }`
 // — a value computed per-vertex and interpolated to the pixel shader (backed by a UMaterialExpressionVertexInterpolator).

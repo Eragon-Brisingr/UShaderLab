@@ -412,11 +412,19 @@ struct USHADERLAB_API FShaderLabModel
 	TArray<FShaderLabValue> Values;
 	TArray<FShaderLabTopoNode> Topology;
 	int32 TopologyRoot = INDEX_NONE;
-	/** Optional material-level outputs (multi-slab): names of Value blocks feeding Opacity/OpacityMask/Refraction/PDO. */
-	FName OpacityValueName;
-	FName OpacityMaskValueName;
-	FName RefractionValueName;
-	FName PixelDepthOffsetValueName;
+
+	/**
+	 * Optional material-level output block (multi-slab): `SL_MATERIAL() void <Name>(inout FShaderLabMaterialOutput O){...}`.
+	 * The whole-material pixel-stage outputs (Opacity/OpacityMask/Refraction/PixelDepthOffset/AmbientOcclusion/
+	 * SurfaceThickness) written here feed the main-material-node pins from a single Custom node (shared computation).
+	 * Mutually exclusive with the single-entry Surface (which carries these fields inline); at most one per shader.
+	 */
+	bool bHasMaterialOutput = false;
+	TArray<FShaderLabEntryParam> MaterialOutputParams;
+	FString MaterialOutputBody;
+	int32 MaterialOutputBodyLine = 0;
+	/** Name of the inout FShaderLabMaterialOutput parameter (e.g. "O"). */
+	FString MaterialOutputParamName;
 
 	// Runtime Virtual Texture write (optional): a `SL_RVTOUTPUT() void <Name>(inout FShaderLabRVTOutput O){...}`
 	// block that fills the channels written into an RVT. Additive alongside the pixel entry (the material still

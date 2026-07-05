@@ -1878,21 +1878,52 @@ namespace
 		S.Expect(TEXT(')'), TEXT("to close SL_FRONTMATERIAL"));
 	}
 
-	/** SL_OPACITY(Name) / SL_OPACITY_MASK(Name): material-level outputs referencing a Value block. */
-	void ParseMaterialOutput(FScanner& S, FName& OutValueName, const TCHAR* What)
+	/**
+	 * SL_MATERIAL() void <Name>([FMaterialPixelParameters Parameters,] inout FShaderLabMaterialOutput O){...}:
+	 * the whole-material pixel-stage output block for a multi-slab shader. Parsed like a pixel entry; the fields
+	 * O.<name> the body writes feed the main-material-node pins from one Custom node. Contract: at most one, and
+	 * not allowed together with a single SL_SURFACE (enforced here + at end-of-parse).
+	 */
+	void ParseMaterialBlock(FScanner& S, FShaderLabModel& Model)
 	{
-		FString Inner;
-		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Inner))
+		FString Ignored;
+		if (!S.ReadBalanced(TEXT('('), TEXT(')'), Ignored)) // SL_MATERIAL()
 		{
 			return;
 		}
-		const FString Name = Inner.TrimStartAndEnd();
-		if (Name.IsEmpty())
+		S.SkipTrivia();
+		const int32 DeclLine = S.Line, DeclCol = S.Column;
+		FString Name, SigInner, Body;
+		int32 BodyLine = 0;
+		if (!ParseAnnotatedFunction(S, Name, SigInner, Body, BodyLine))
 		{
-			S.Error(FString::Printf(TEXT("%s expects a Value block name"), What));
 			return;
 		}
-		OutValueName = FName(*Name);
+		TArray<FShaderLabEntryParam> Params;
+		if (!ParseEntryParams(SigInner, Params) || Params.Num() < 1)
+		{
+			S.Error(TEXT("SL_MATERIAL must take an (inout FShaderLabMaterialOutput) parameter"), DeclLine, DeclCol);
+			return;
+		}
+		if (!ValidateBodyParameters(S, Params, Body, TEXT("FMaterialPixelParameters"), /*bRequireStruct*/ true, TEXT("SL_MATERIAL"), DeclLine, DeclCol))
+		{
+			return;
+		}
+		if (Params.Last().Type != TEXT("FShaderLabMaterialOutput"))
+		{
+			S.Error(FString::Printf(TEXT("SL_MATERIAL must take an (inout FShaderLabMaterialOutput), got '%s'"), *Params.Last().Type), DeclLine, DeclCol);
+			return;
+		}
+		if (Model.bHasMaterialOutput)
+		{
+			S.Error(TEXT("A shader may declare only one SL_MATERIAL block"), DeclLine, DeclCol);
+			return;
+		}
+		Model.bHasMaterialOutput = true;
+		Model.MaterialOutputParams = MoveTemp(Params);
+		Model.MaterialOutputParamName = Model.MaterialOutputParams.Last().Name;
+		Model.MaterialOutputBody = MoveTemp(Body);
+		Model.MaterialOutputBodyLine = BodyLine;
 	}
 }
 
@@ -2042,7 +2073,7 @@ bool FShaderLabParser::Parse(
 		else if (Token == TEXT("SL_SLAB"))
 		{
 			if (RejectInLibrary(TEXT("SL_SLAB"))) { return false; }
-			ParseBsdfBlock(S, OutModel, EShaderLabBsdfType::Slab, TEXT("SL_SLAB"), TEXT("FShaderLabSurface"));
+			ParseBsdfBlock(S, OutModel, EShaderLabBsdfType::Slab, TEXT("SL_SLAB"), TEXT("FShaderLabSlab"));
 		}
 		else if (Token == TEXT("SL_UNLIT"))
 		{
@@ -2099,25 +2130,10 @@ bool FShaderLabParser::Parse(
 			if (RejectInLibrary(TEXT("SL_FRONTMATERIAL"))) { return false; }
 			ParseFrontMaterial(S, OutModel);
 		}
-		else if (Token == TEXT("SL_OPACITY"))
+		else if (Token == TEXT("SL_MATERIAL"))
 		{
-			if (RejectInLibrary(TEXT("SL_OPACITY"))) { return false; }
-			ParseMaterialOutput(S, OutModel.OpacityValueName, TEXT("SL_OPACITY"));
-		}
-		else if (Token == TEXT("SL_OPACITY_MASK"))
-		{
-			if (RejectInLibrary(TEXT("SL_OPACITY_MASK"))) { return false; }
-			ParseMaterialOutput(S, OutModel.OpacityMaskValueName, TEXT("SL_OPACITY_MASK"));
-		}
-		else if (Token == TEXT("SL_REFRACTION"))
-		{
-			if (RejectInLibrary(TEXT("SL_REFRACTION"))) { return false; }
-			ParseMaterialOutput(S, OutModel.RefractionValueName, TEXT("SL_REFRACTION"));
-		}
-		else if (Token == TEXT("SL_PIXEL_DEPTH_OFFSET"))
-		{
-			if (RejectInLibrary(TEXT("SL_PIXEL_DEPTH_OFFSET"))) { return false; }
-			ParseMaterialOutput(S, OutModel.PixelDepthOffsetValueName, TEXT("SL_PIXEL_DEPTH_OFFSET"));
+			if (RejectInLibrary(TEXT("SL_MATERIAL"))) { return false; }
+			ParseMaterialBlock(S, OutModel);
 		}
 		else
 		{
@@ -2174,13 +2190,12 @@ bool FShaderLabParser::Parse(
 		return false;
 	}
 
-	// Material-level output markers only apply to the multi-Slab path (they name a Value block). In a single
-	// pixel entry they would be silently dropped — reject with guidance to use the S.* fields instead.
-	if (OutModel.bHasSurface
-		&& (!OutModel.OpacityValueName.IsNone() || !OutModel.OpacityMaskValueName.IsNone()
-			|| !OutModel.RefractionValueName.IsNone() || !OutModel.PixelDepthOffsetValueName.IsNone()))
+	// The SL_MATERIAL block is the multi-Slab counterpart of the single-Surface material-level fields. A single
+	// SL_SURFACE already carries O.* as S.* on its own struct, so having both is redundant and ambiguous — reject
+	// with guidance to use the S.* fields instead.
+	if (OutModel.bHasSurface && OutModel.bHasMaterialOutput)
 	{
-		S.Error(TEXT("SL_OPACITY / SL_OPACITY_MASK / SL_REFRACTION / SL_PIXEL_DEPTH_OFFSET are for multi-Slab shaders (with SL_FRONTMATERIAL). In a single SL_SURFACE, set S.Opacity / S.OpacityMask / S.Refraction / S.PixelDepthOffset instead."));
+		S.Error(TEXT("SL_MATERIAL is for multi-Slab shaders (with SL_FRONTMATERIAL). In a single SL_SURFACE, set S.Opacity / S.OpacityMask / S.Refraction / S.PixelDepthOffset / S.AmbientOcclusion / S.SurfaceThickness instead."));
 		return false;
 	}
 	if (bHasMultiSlab)

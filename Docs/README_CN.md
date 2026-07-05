@@ -181,17 +181,12 @@ void Surface(inout FShaderLabSurface S)
 }
 ```
 
-常用字段：
+`FShaderLabSurface` = 18 个 SlabBSDF 着色引脚 **加上** 材质级（整材质）输出字段，所以简单材质可以在一个 body 里全部写完。常用字段：
 
-- `DiffuseAlbedo`
-- `F0`
-- `Roughness`
-- `Normal`
-- `EmissiveColor`
-- `Opacity`
-- `OpacityMask`
-- `Refraction`
-- `PixelDepthOffset`
+- 着色（SlabBSDF 引脚）：`DiffuseAlbedo`、`F0`、`F90`、`Roughness`、`Anisotropy`、`Normal`、`Tangent`、`EmissiveColor`、`SSSMFP`、`SecondRoughness`、`Fuzz*`、`Glint*` …
+- 材质级：`Opacity`、`OpacityMask`、`Refraction`、`PixelDepthOffset`、`AmbientOcclusion`、`SurfaceThickness`
+
+材质级字段仅在匹配的 `Domain`/`BlendMode` 下生效（建图期按引擎 `IsPropertyActive` 做契约校验，不匹配则映射 `.usl` 行报错）：`OpacityMask` 需 `Masked`；`Refraction` 需半透明混合 + `RefractionMethod = RM_IndexOfRefraction`；`SurfaceThickness` 需 `bIsThinSurface = true`。**`Opacity` 是覆盖率**：Substrate 下引擎的 `MP_Opacity` 仅对 `AlphaComposite` 激活，因此半透明/贴花的覆盖率由建图器**自动在整材质外包一层 Substrate Weight 节点**实现（你只需写 `S.Opacity`）。
 
 如果需要在 body 里使用依赖材质上下文的变换函数，可以显式声明 `Parameters`：
 
@@ -231,21 +226,21 @@ void Unlit(inout FShaderLabUnlit U)
 
 ## 多层材质
 
-多个 `SL_SLAB` 可以通过 `SL_FRONTMATERIAL` 组合成一个 Substrate 材质。
+多个 `SL_SLAB` 可以通过 `SL_FRONTMATERIAL` 组合成一个 Substrate 材质。Slab 是纯 BSDF 层，参数为 `inout FShaderLabSlab`（只有 18 个 SlabBSDF 引脚，没有 Opacity 等材质级字段）。整材质输出写在单独的 `SL_MATERIAL` 块里（见下）。
 
 ```hlsl
 SL_PROPERTY(Category = "Layer", ClampMin = 0, ClampMax = 1)
 float Mix = 0.5;
 
 SL_SLAB()
-void Base(inout FShaderLabSurface S)
+void Base(inout FShaderLabSlab S)
 {
     S.DiffuseAlbedo = float3(0.1, 0.1, 0.1);
     S.Roughness = 0.8;
 }
 
 SL_SLAB()
-void Coat(inout FShaderLabSurface S)
+void Coat(inout FShaderLabSlab S)
 {
     S.DiffuseAlbedo = float3(0.8, 0.2, 0.1);
     S.Roughness = 0.2;
@@ -274,6 +269,16 @@ float EdgeMask()
 SL_FRONTMATERIAL(HorizontalMix(Base, Coat, EdgeMask))
 ```
 
+多层材质的整材质输出（单入口 `SL_SURFACE` 里是 `S.*`）写在 `SL_MATERIAL` 块里，填 `FShaderLabMaterialOutput`——一个 Custom 节点输出全部字段（共享计算）。它与 `SL_SURFACE` 互斥。
+
+```hlsl
+SL_MATERIAL()
+void Material(inout FShaderLabMaterialOutput O)
+{
+    O.OpacityMask = Texture2DSample(MaskTex, MaskTexSampler, UE_TextureCoordinate(0)).a;
+}
+```
+
 ## 顶点与插值
 
 `SL_VERTEX` 用于输出顶点阶段数据，比如世界位置偏移。
@@ -288,6 +293,8 @@ void Vertex(inout FShaderLabVertex V)
     V.WorldPositionOffset = float3(0, 0, Offset);
 }
 ```
+
+`SL_VERTEX` 还能在顶点频率计算 UV，写入 `V.CustomizedUV0..7`（插值到像素，用 `UE_TextureCoordinate(i)` 读回）。写 `V.CustomizedUV<i>` **必须**配 `SL_SETTINGS(NumCustomizedUVs = N)` 且 `N > i`——引擎只分配前 `NumCustomizedUVs` 组（默认 0），其余槽位直接透传原始顶点 texcoord；ShaderLab 会把「写了 UV<i> 但 N ≤ i」变成建图错误而非静默失效。示例见 `Shaders/Examples/CustomizedUV.usl`。
 
 `SL_INTERPOLATOR` 用于在顶点阶段计算一个值，并在像素阶段读取。
 

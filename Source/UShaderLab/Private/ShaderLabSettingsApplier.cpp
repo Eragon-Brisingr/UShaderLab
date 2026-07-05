@@ -26,6 +26,7 @@ namespace ShaderLabSettings_Private
 			FName(TEXT("bIsThinSurface")),
 			FName(TEXT("DitheredLODTransition")),
 			FName(TEXT("RefractionMethod")),
+			FName(TEXT("NumCustomizedUVs")), // caps how many CustomizedUV<i> vertex outputs the material compiles
 		};
 		return Names;
 	}

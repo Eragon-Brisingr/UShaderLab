@@ -181,17 +181,18 @@ void Surface(inout FShaderLabSurface S)
 }
 ```
 
-Common fields:
+`FShaderLabSurface` = the 18 SlabBSDF shading pins **plus** the material-level (whole-material) outputs, so a
+simple material writes everything in one block. Common fields:
 
-- `DiffuseAlbedo`
-- `F0`
-- `Roughness`
-- `Normal`
-- `EmissiveColor`
-- `Opacity`
-- `OpacityMask`
-- `Refraction`
-- `PixelDepthOffset`
+- Shading (SlabBSDF pins): `DiffuseAlbedo`, `F0`, `F90`, `Roughness`, `Anisotropy`, `Normal`, `Tangent`,
+  `EmissiveColor`, `SSSMFP`, `SecondRoughness`, `Fuzz*`, `Glint*`, …
+- Material-level: `Opacity`, `OpacityMask`, `Refraction`, `PixelDepthOffset`, `AmbientOcclusion`, `SurfaceThickness`
+
+The material-level fields are only active for the matching `Domain`/`BlendMode` (validated at build with a
+`.usl`-line error, mirroring the engine): `OpacityMask` needs `Masked`; `Refraction` needs a translucent blend +
+`RefractionMethod = RM_IndexOfRefraction`; `SurfaceThickness` needs `bIsThinSurface = true`. **`Opacity` is
+coverage**: under Substrate the engine's `MP_Opacity` is only active for `AlphaComposite`, so translucent/decal
+coverage is applied automatically by wrapping the material in a Substrate Weight node (you just write `S.Opacity`).
 
 If a body needs transform helpers that depend on the material context, declare `Parameters` explicitly:
 
@@ -231,21 +232,23 @@ Common entries:
 
 ## Layered Materials
 
-Multiple `SL_SLAB` blocks can be combined into one Substrate material with `SL_FRONTMATERIAL`.
+Multiple `SL_SLAB` blocks can be combined into one Substrate material with `SL_FRONTMATERIAL`. A slab is a
+pure BSDF layer, so it takes `inout FShaderLabSlab` (the 18 SlabBSDF pins only — no material-level fields like
+Opacity). Whole-material outputs go in an `SL_MATERIAL` block (see below).
 
 ```hlsl
 SL_PROPERTY(Category = "Layer", ClampMin = 0, ClampMax = 1)
 float Mix = 0.5;
 
 SL_SLAB()
-void Base(inout FShaderLabSurface S)
+void Base(inout FShaderLabSlab S)
 {
     S.DiffuseAlbedo = float3(0.1, 0.1, 0.1);
     S.Roughness = 0.8;
 }
 
 SL_SLAB()
-void Coat(inout FShaderLabSurface S)
+void Coat(inout FShaderLabSlab S)
 {
     S.DiffuseAlbedo = float3(0.8, 0.2, 0.1);
     S.Roughness = 0.2;
@@ -274,6 +277,18 @@ float EdgeMask()
 SL_FRONTMATERIAL(HorizontalMix(Base, Coat, EdgeMask))
 ```
 
+For a layered material, the whole-material outputs (which a single `SL_SURFACE` would carry as `S.*`) go in an
+`SL_MATERIAL` block filling `FShaderLabMaterialOutput` — one Custom node feeds all of them (shared computation).
+It is mutually exclusive with `SL_SURFACE`.
+
+```hlsl
+SL_MATERIAL()
+void Material(inout FShaderLabMaterialOutput O)
+{
+    O.OpacityMask = Texture2DSample(MaskTex, MaskTexSampler, UE_TextureCoordinate(0)).a;
+}
+```
+
 ## Vertex And Interpolator
 
 `SL_VERTEX` outputs vertex-stage data, such as world position offset.
@@ -288,6 +303,12 @@ void Vertex(inout FShaderLabVertex V)
     V.WorldPositionOffset = float3(0, 0, Offset);
 }
 ```
+
+`SL_VERTEX` can also compute UVs at vertex frequency into `V.CustomizedUV0..7` (interpolated to the pixel shader,
+read back with `UE_TextureCoordinate(i)`). Writing `V.CustomizedUV<i>` **requires** `SL_SETTINGS(NumCustomizedUVs = N)`
+with `N > i` — the engine only allocates the first `NumCustomizedUVs` slots (default 0) and otherwise passes the
+raw vertex texcoord through. ShaderLab turns a missing/too-small `NumCustomizedUVs` into a build error rather than a
+silent no-op. See `Shaders/Examples/CustomizedUV.usl`.
 
 `SL_INTERPOLATOR` computes a value in the vertex stage and reads it in the pixel stage.
 
