@@ -20,6 +20,11 @@
 			"LoadingPhase": "Default"
 		},
 		{
+			"Name": "UShaderLabBuilder",
+			"Type": "UncookedOnly",
+			"LoadingPhase": "Default"
+		},
+		{
 			"Name": "UShaderLabEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default"

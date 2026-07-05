@@ -8,15 +8,16 @@ class UMaterial;
 struct FShaderLabModel;
 
 /**
- * Editor-only builder that turns a parsed FShaderLabModel into a UMaterial expression graph:
- * property parameter nodes + a Custom HLSL node for the Surface body wired into a Substrate
- * Slab BSDF (-> FrontMaterial), plus an optional Vertex Custom node for WPO/displacement/UVs.
+ * Turns a parsed FShaderLabModel into a UMaterial expression graph: property parameter nodes + a Custom
+ * HLSL node for the Surface body wired into a Substrate Slab BSDF (-> FrontMaterial), plus an optional
+ * Vertex Custom node for WPO/displacement/UVs. Lives in the UncookedOnly UShaderLabBuilder module, so it
+ * runs in the editor AND under `-game` on uncooked data (not in cooked builds — see AIDoc §2.9).
  *
  * The build is fully deterministic for a given model (node creation order, input/output order,
  * generated HLSL) so the cook-time and editor-time graphs — and therefore the baked uniform
  * expression set — match.
  */
-class USHADERLABEDITOR_API FShaderLabGraphBuilder
+class USHADERLABBUILDER_API FShaderLabGraphBuilder
 {
 public:
 	/**
@@ -35,6 +36,15 @@ public:
 	 * at shader compile. Does NOT trigger compilation (the caller decides when).
 	 */
 	static void BuildPoisonInto(UMaterial& Material, const TArray<FString>& Diagnostics, const FString& SrcPath);
+
+	/**
+	 * Resolve a virtual shader path ("/Project/Lib/X.uslfunc", "/Plugin/ShaderLab/...", "/Engine/...") to an
+	 * absolute disk path via the registered shader-source directory mappings (longest-prefix match, exact-root
+	 * allowed). Returns false if no mapping root contains the path. The single canonical reversal of the
+	 * shader-source mappings — used to load `.uslfunc` imports, by the editor hot-reload loader, and by the
+	 * VSCode button. (Forward direction: FShaderLabMaterialRegistry::MakeVirtualShaderPath.)
+	 */
+	static bool ResolveVirtualShaderFile(const FString& VirtualPath, FString& OutDiskPath);
 
 	/**
 	 * Virtual shader root under which per-shader generated local-code headers live

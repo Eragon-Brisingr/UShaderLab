@@ -16,6 +16,14 @@ class UMaterial;
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnShaderLabBuildMaterial, UMaterial& /*Material*/, const FShaderLabModel& /*Model*/);
 
 /**
+ * Broadcast AFTER a base material's graph has been fully (re)built and compiled by the uncooked builder.
+ * Split from OnBuildMaterial so the editor-only reaction (refreshing open Material Instance editors) runs
+ * strictly after the build, without dragging the MaterialEditor dependency into the UncookedOnly builder
+ * module (which must load in `-game`, where editor-UI modules are absent). No listeners in `-game`.
+ */
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnShaderLabMaterialGraphBuilt, UMaterial& /*Material*/);
+
+/**
  * Owns the in-memory base materials. They live in a compiled-in package named "/Script/UShaderLab"
  * so that saved assets (MICs) can hard-reference them by object path and have that import resolve
  * via FindObject in editor, cook AND cooked runtime without any .uasset on disk — the same trick
@@ -55,11 +63,15 @@ public:
 
 	FOnShaderLabBuildMaterial& OnBuildMaterial() { return BuildMaterialDelegate; }
 
+	/** Fired by the uncooked builder once a base material's graph is built + compiled (see delegate doc). */
+	FOnShaderLabMaterialGraphBuilt& OnMaterialGraphBuilt() { return MaterialGraphBuiltDelegate; }
+
 	/** Models registered so far, keyed by object name (used by the instance factory picker and the example/validation commandlets). */
 	const TMap<FName, FShaderLabModel>& GetRegisteredModels() const { return RegisteredModels; }
 
 private:
 	UPackage* Package = nullptr;
 	FOnShaderLabBuildMaterial BuildMaterialDelegate;
+	FOnShaderLabMaterialGraphBuilt MaterialGraphBuiltDelegate;
 	TMap<FName, FShaderLabModel> RegisteredModels;
 };

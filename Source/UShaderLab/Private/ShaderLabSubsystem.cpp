@@ -42,10 +42,13 @@ void UShaderLabSubsystem::DiscoverAndRegisterAll()
 	bScanned = true;
 
 	// Both editor and cooked runtime rebuild from the SAME .usl sources — there is no serialized
-	// side data. The .usl files are staged into packaged builds (a wildcard RuntimeDependency in
-	// ShaderLab.Build.cs) and the parser/discovery are runtime-safe, so a cooked build re-parses
-	// them exactly as the editor does. In the editor the bound builder compiles a graph; in a cooked
-	// build it only applies settings to a never-rendered base shell (the instances carry the shaders).
+	// side data. The .usl files are staged into packaged builds by UShaderLab.Build.cs, which ENUMERATES
+	// each file into RuntimeDependencies and registers the source dirs as ExternalDependencies so new/removed
+	// files invalidate the makefile (NOT a wildcard RuntimeDependency — that was the classic trap that
+	// silently dropped newly added .usl; see Build.cs + AIDoc §5). The parser/discovery are runtime-safe, so
+	// a cooked build re-parses them exactly as the editor does. In the editor (and `-game`) the bound builder
+	// compiles a graph; in a cooked build it only applies settings to a never-rendered base shell (the
+	// instances carry the shaders).
 	const TArray<FString> Files = FShaderLabDiscovery::FindShaderLabFiles();
 	int32 NumOk = 0;
 	for (const FString& File : Files)

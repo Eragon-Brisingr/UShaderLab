@@ -41,7 +41,6 @@
 #include "ShaderLabIntrinsicRegistry.h"
 #include "ShaderLabAnchorCapabilityRegistry.h"
 #include "ShaderLabImportResolver.h"
-#include "ShaderLabRuntimeBuilder.h"
 #include "UObject/Class.h"
 #include "ShaderLabSettingsApplier.h"
 #include "UObject/UObjectGlobals.h"
@@ -130,31 +129,9 @@ namespace ShaderLabGraph
 		return Full;
 	}
 
-	/**
-	 * Resolve a virtual shader path ("/Project/Lib/X.uslfunc", "/Plugin/ShaderLab/...", "/Engine/...") to an
-	 * absolute disk path via the editor's registered shader-source directory mappings (longest-prefix match).
-	 * Returns false if no mapping root contains the path. Used to load `.uslfunc` imports off disk.
-	 */
-	static bool ResolveVirtualShaderFile(const FString& VirtualPath, FString& OutDiskPath)
-	{
-		FString Best, BestDir;
-		for (const TPair<FString, FString>& Pair : AllShaderSourceDirectoryMappings())
-		{
-			if ((VirtualPath.StartsWith(Pair.Key + TEXT("/")) || VirtualPath == Pair.Key) && Pair.Key.Len() > Best.Len())
-			{
-				Best = Pair.Key;
-				BestDir = Pair.Value;
-			}
-		}
-		if (Best.IsEmpty())
-		{
-			return false;
-		}
-		FString Rest = VirtualPath.Mid(Best.Len());
-		Rest.RemoveFromStart(TEXT("/"));
-		OutDiskPath = FPaths::Combine(BestDir, Rest);
-		return true;
-	}
+	// Virtual-shader-path -> disk resolution is now the shared FShaderLabGraphBuilder::ResolveVirtualShaderFile
+	// (defined below, exposed in the header) so the editor module (hot-reload loader) and the VSCode button
+	// reuse the same longest-prefix-match logic instead of each hand-rolling it.
 
 	/**
 	 * Wrap a user HLSL body so shader-compiler errors map back to the .usl source: a `#line`
@@ -2354,6 +2331,27 @@ namespace ShaderLabGraph
 			return nullptr;
 		}
 	}
+}
+
+bool FShaderLabGraphBuilder::ResolveVirtualShaderFile(const FString& VirtualPath, FString& OutDiskPath)
+{
+	FString Best, BestDir;
+	for (const TPair<FString, FString>& Pair : AllShaderSourceDirectoryMappings())
+	{
+		if ((VirtualPath.StartsWith(Pair.Key + TEXT("/")) || VirtualPath == Pair.Key) && Pair.Key.Len() > Best.Len())
+		{
+			Best = Pair.Key;
+			BestDir = Pair.Value;
+		}
+	}
+	if (Best.IsEmpty())
+	{
+		return false;
+	}
+	FString Rest = VirtualPath.Mid(Best.Len());
+	Rest.RemoveFromStart(TEXT("/"));
+	OutDiskPath = FPaths::Combine(BestDir, Rest);
+	return true;
 }
 
 bool FShaderLabGraphBuilder::BuildInto(UMaterial& Material, const FShaderLabModel& Model, TArray<FString>& OutErrors)

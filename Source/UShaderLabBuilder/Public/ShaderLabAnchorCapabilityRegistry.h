@@ -79,7 +79,7 @@ struct FShaderLabAnchorCapability
  * Distance Field) on first use; other editor modules may register their own from their StartupModule via
  * Get().Register(...). The graph builder queries it once per build.
  */
-class USHADERLABEDITOR_API FShaderLabAnchorCapabilityRegistry
+class USHADERLABBUILDER_API FShaderLabAnchorCapabilityRegistry
 {
 public:
 	static FShaderLabAnchorCapabilityRegistry& Get();

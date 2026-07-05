@@ -86,7 +86,7 @@ struct FShaderLabIntrinsicDesc
  * other editor modules can register intrinsics for their own custom UMaterialExpression nodes from
  * their StartupModule via Get().Register(...).
  */
-class USHADERLABEDITOR_API FShaderLabIntrinsicRegistry
+class USHADERLABBUILDER_API FShaderLabIntrinsicRegistry
 {
 public:
 	static FShaderLabIntrinsicRegistry& Get();

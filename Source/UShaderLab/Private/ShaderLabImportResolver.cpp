@@ -36,11 +36,6 @@ namespace ShaderLabResolver_Private
 		return P.ToLower();
 	}
 
-	static bool IsTexture(const FShaderLabProperty& P)
-	{
-		return P.Type == EShaderLabPropertyType::Texture2D || P.Type == EShaderLabPropertyType::TextureCube;
-	}
-
 	struct FResolveState
 	{
 		const FShaderLabImportResolver::FSourceLoader& Loader;
@@ -267,7 +262,12 @@ bool FShaderLabImportResolver::Resolve(
 					continue;
 				}
 				Lib.PropRewrite.Add(Prop.Name, Promoted);
-				if (IsTexture(Prop))
+				// A texture property of ANY kind (2D/Cube/2DArray/3D/CubeArray) carries a companion
+				// `<Name>Sampler`; its promoted name must be rewritten in lockstep with the texture, or a
+				// namespaced import leaves the body's `XSampler` unrewritten while the emitted parameter is
+				// `NS_XSampler` -> undefined symbol. Use the canonical predicate (ShaderLabModel.h) so this
+				// stays in step with the full set of texture types.
+				if (ShaderLabIsTextureType(Prop.Type))
 				{
 					Lib.PropRewrite.Add(
 						FName(*(Prop.Name.ToString() + TEXT("Sampler"))),

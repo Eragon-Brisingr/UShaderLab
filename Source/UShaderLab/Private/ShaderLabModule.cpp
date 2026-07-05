@@ -16,9 +16,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogShaderLab, Log, All);
 void FShaderLabModule::StartupModule()
 {
 #if !WITH_EDITOR
-	// In cooked builds there is no editor graph builder; apply material settings when the registry
-	// builds a base shell. The shell carries no shader map — instances carry their own.
-	FShaderLabMaterialRegistry::Get().OnBuildMaterial().AddLambda(
+	// In cooked builds there is no graph builder; apply material settings when the registry builds a base
+	// shell. The shell carries no shader map — instances carry their own.
+	BuildHandle = FShaderLabMaterialRegistry::Get().OnBuildMaterial().AddLambda(
 		[](UMaterial& Material, const FShaderLabModel& Model)
 		{
 			FShaderLabRuntimeBuilder::ApplySettings(Material, Model);
@@ -29,6 +29,13 @@ void FShaderLabModule::StartupModule()
 
 void FShaderLabModule::ShutdownModule()
 {
+#if !WITH_EDITOR
+	if (BuildHandle.IsValid())
+	{
+		FShaderLabMaterialRegistry::Get().OnBuildMaterial().Remove(BuildHandle);
+		BuildHandle.Reset();
+	}
+#endif
 }
 
 IMPLEMENT_MODULE(FShaderLabModule, UShaderLab)

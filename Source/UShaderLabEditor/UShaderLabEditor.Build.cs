@@ -20,6 +20,7 @@ public class UShaderLabEditor : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"UShaderLab",
+			"UShaderLabBuilder",
 			"RenderCore",
 			"RHI",
 			"Json",

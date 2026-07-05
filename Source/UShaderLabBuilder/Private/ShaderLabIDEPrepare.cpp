@@ -6,7 +6,9 @@
 //   1. <Plugin>/Shaders/Private/ShaderLabUENode.ush — the UE_ node-intrinsic stubs (+ their enums)
 //                                          generated from FShaderLabIntrinsicRegistry. (The static
 //                                          ShaderLab.ush umbrella includes it; it is IDE-only.)
-//   2. <Project>/.vscode/settings.json  — merges (non-destructively) files.associations
+//   2. <Plugin>/Shaders/Private/UEFunctions/Transform.ush + TransformPosition.ush — the generated
+//                                          UE_Transform{From}VectorTo{To} / ...PositionTo{To} stubs (all space pairs).
+//   3. <Project>/.vscode/settings.json  — merges (non-destructively) files.associations
 //                                          (*.usl/*.uslfunc/*.usf/*.ush -> hlsl) and shader-validator.pathRemapping
 //                                          (virtual shader roots -> disk, from AllShaderSourceDirectoryMappings).
 //                                          pathRemapping is machine-specific; the command regenerates it.
@@ -414,7 +416,7 @@ namespace ShaderLabIDEPrepare_Private
 	static void Run(const TArray<FString>& /*Args*/)
 	{
 		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("UShaderLab"));
-		check(Plugin.IsValid()); // The command lives in this plugin's editor module; it must be findable.
+		check(Plugin.IsValid()); // The command lives in this plugin's builder module; it must be findable.
 
 		const FString PluginShaderDir = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders"));
 		const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
@@ -430,5 +432,5 @@ namespace ShaderLabIDEPrepare_Private
 
 static FAutoConsoleCommand GShaderLabIDEPrepareCommand(
 	TEXT("ShaderLab.IDE.Prepare"),
-	TEXT("Generate IDE completion assets for .usl: <Plugin>/Shaders/ShaderLab.ush, shadertoolsconfig.json, .vscode/settings.json."),
+	TEXT("Generate IDE completion assets for .usl: Private/ShaderLabUENode.ush, Private/UEFunctions/Transform.ush + TransformPosition.ush, and .vscode/settings.json."),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&ShaderLabIDEPrepare_Private::Run));
