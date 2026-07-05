@@ -24,6 +24,7 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "RenderUtils.h" // Substrate::IsSubstrateEnabled()
 #include "ShaderCore.h"
 #include "ShaderLabIntrinsicRegistry.h"
 
@@ -401,6 +402,20 @@ namespace ShaderLabIDEPrepare_Private
 		if (!Defines->TryGetStringField(TEXT("SHADERLAB_IDE"), DefineValue) || DefineValue != TEXT("1"))
 		{
 			Defines->SetStringField(TEXT("SHADERLAB_IDE"), TEXT("1"));
+			Settings->SetObjectField(TEXT("shader-validator.defines"), Defines);
+			bChanged = true;
+		}
+
+		// SHADERLAB_SUBSTRATE picks the surface-struct parameterization (Substrate Slab fields vs legacy
+		// Metallic/Roughness) the IDE checks against. It mirrors the project's r.Substrate so authoring on
+		// the legacy (r.Substrate=0) branch sees the legacy FShaderLabSurface (S.BaseColor/Metallic/...) and
+		// does not red-underline it as "no member". The real compiler derives this from the engine's own
+		// SUBSTRATE_ENABLED; this only affects the editor's shader-validator.
+		const TCHAR* SubstrateValue = Substrate::IsSubstrateEnabled() ? TEXT("1") : TEXT("0");
+		FString SubstrateDefine;
+		if (!Defines->TryGetStringField(TEXT("SHADERLAB_SUBSTRATE"), SubstrateDefine) || SubstrateDefine != SubstrateValue)
+		{
+			Defines->SetStringField(TEXT("SHADERLAB_SUBSTRATE"), SubstrateValue);
 			Settings->SetObjectField(TEXT("shader-validator.defines"), Defines);
 			bChanged = true;
 		}

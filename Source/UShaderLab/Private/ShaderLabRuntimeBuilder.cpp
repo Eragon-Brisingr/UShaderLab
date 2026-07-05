@@ -8,6 +8,7 @@
 #include "MaterialTypes.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "RenderUtils.h" // Substrate::IsSubstrateEnabled()
 #include "ShaderLabModel.h"
 #include "ShaderLabSettingsApplier.h"
 
@@ -44,6 +45,7 @@ namespace ShaderLabRuntime_Private
 	static const FFieldToProperty GFieldToProperty[] = {
 		{ TEXT(".DiffuseAlbedo"),    MP_DiffuseColor },   // Substrate Slab albedo/F0 parameterization
 		{ TEXT(".F0"),               MP_SpecularColor },
+		{ TEXT(".BaseColor"),        MP_BaseColor },      // legacy (non-Substrate) DefaultLit parameterization
 		{ TEXT(".Normal"),           MP_Normal },
 		{ TEXT(".Roughness"),        MP_Roughness },
 		{ TEXT(".Metallic"),         MP_Metallic },
@@ -78,7 +80,8 @@ namespace ShaderLabRuntime_Private
 		// mask for the Decal domain even if field detection missed everything (e.g. body writes via a helper).
 		if (!bAny && Model.Settings.Domain == EShaderLabDomain::Decal)
 		{
-			Data.SetPropertyConnected(MP_DiffuseColor);
+			// Base-color channel differs by scheme: Substrate uses MP_DiffuseColor, legacy MP_BaseColor.
+			Data.SetPropertyConnected(Substrate::IsSubstrateEnabled() ? MP_DiffuseColor : MP_BaseColor);
 			Data.SetPropertyConnected(MP_Normal);
 		}
 	}
@@ -111,6 +114,19 @@ void FShaderLabRuntimeBuilder::ApplySettings(UMaterial& Material, const FShaderL
 	}
 
 	Material.TwoSided = Model.Settings.bTwoSided ? 1 : 0;
+
+	// Legacy (non-Substrate): set the shell's shading model explicitly. A MIC with no ShadingModel override
+	// derives its ShadingModels from Parent->GetShadingModels() (UMaterialInstance::UpdateOverridableBaseProperties,
+	// MaterialInstance.cpp), so a shell left at the default MSM_DefaultLit would make an SL_UNLIT material's
+	// instance render lit and mismatch its baked Unlit shader map. Mirror the editor graph builder's choice
+	// (ShaderLabSurfaceEmitter_Legacy.inl). Under Substrate the shading model is driven by the FrontMaterial
+	// graph (MSM_FromMaterialExpression), so leave it untouched — matching the Substrate shell's existing behavior.
+	if (!Substrate::IsSubstrateEnabled() && Model.Settings.Domain == EShaderLabDomain::Surface)
+	{
+		const bool bUnlit = !Model.bHasSurface && Model.Slabs.Num() == 1
+			&& Model.Slabs[0].BsdfType == EShaderLabBsdfType::Unlit;
+		Material.SetShadingModel(bUnlit ? MSM_Unlit : MSM_DefaultLit);
+	}
 
 	// Reflected long-tail settings. A failure here means a malformed .usl shipped in the build, so
 	// log it loudly. (No usage flags: the base shell is a never-rendered template; usage lives on
