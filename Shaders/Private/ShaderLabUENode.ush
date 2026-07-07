@@ -53,8 +53,6 @@ float UE_IsOrthographic() { return (float)0; }
 float2 UE_LightmapUVs() { return (float2)0; }
 float3 UE_LightVector() { return (float3)0; }
 float3 UE_LocalPosition() { return (float3)0; }
-float3 UE_MainDirectionalLightDirection() { return (float3)0; }
-float3 UE_MainDirectionalLightIlluminance() { return (float3)0; }
 float3 UE_ObjectBounds() { return (float3)0; }
 float3 UE_ObjectLocalBounds() { return (float3)0; }
 float3 UE_ObjectOrientation() { return (float3)0; }

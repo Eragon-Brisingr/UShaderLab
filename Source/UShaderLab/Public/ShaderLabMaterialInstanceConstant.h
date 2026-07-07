@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Misc/EngineVersionComparison.h"
 #include "ShaderLabMaterialInstanceConstant.generated.h"
 
 /**
@@ -35,6 +36,29 @@ public:
 	//~ UObject interface
 	virtual void PostLoad() override;
 	//~ End UObject interface
+
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	// --- Per-instance material usage (UE 5.7 backport of 5.8's per-instance UsageFlags) ------------------
+	// UE 5.7 has no instance-level usage override: FMaterialResource::IsUsedWith*() reads the BASE material's
+	// bUsedWith* only. Since a ShaderLab base is a transient /Script shell (usage=0, never cooked), per-instance
+	// usage must live on THIS instance. UE 5.8 added exactly this (BasePropertyOverrides.UsageFlags + resource
+	// reading MaterialInstance->GetUsageByFlag). We reproduce that here — entirely in the subclass, no engine
+	// change — so the instance's own static-permutation shader map compiles only the vertex-factory permutations
+	// its recorded usages need (on-demand, minimal variants). On 5.8 this whole block is compiled out and the
+	// engine's native mechanism is used instead.
+	//
+	// CheckMaterialUsage records the requested usage into ShaderLabUsageMask (and recompiles); the custom
+	// FShaderLabMaterialResource (returned from AllocatePermutationResource) reads the mask in its IsUsedWith*
+	// overrides (compile-time gating) and folds it into GetShaderMapId (cache invalidation); CheckMaterialUsage_
+	// Concurrent answers the runtime draw-time check from the mask.
+	virtual bool CheckMaterialUsage(const EMaterialUsage Usage) override;
+	virtual bool CheckMaterialUsage_Concurrent(const EMaterialUsage Usage) const override;
+	virtual FMaterialResource* AllocatePermutationResource() override;
+
+	/** True if the given usage bit is recorded on this instance. */
+	bool HasShaderLabUsage(EMaterialUsage Usage) const { return (ShaderLabUsageMask & (1u << static_cast<uint32>(Usage))) != 0u; }
+	uint32 GetShaderLabUsageMask() const { return ShaderLabUsageMask; }
+#endif // UE_VERSION_OLDER_THAN(5, 8, 0)
 
 #if WITH_EDITOR
 	//~ UObject interface
@@ -109,5 +133,17 @@ private:
 	 * cached-expression copy is.
 	 */
 	void ApplyShaderLabProfileOverrides();
+#endif
+
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	/**
+	 * Per-instance material-usage bitmask (bit i = 1<<EMaterialUsage). Backports UE 5.8's per-instance usage to
+	 * 5.7. A UPROPERTY (tagged serialization) so it persists across save/cook AND upgrades safely: on a later
+	 * 5.8 the `#if` drops this property, and the engine's tagged property serialization simply skips the unknown
+	 * tag when loading a 5.7-authored asset (a raw FArchive append here instead corrupted the export serial size
+	 * — "Serial size mismatch" — and was NOT upgrade-safe). On 5.8 the whole block is excluded (zero footprint).
+	 */
+	UPROPERTY()
+	uint32 ShaderLabUsageMask = 0;
 #endif
 };

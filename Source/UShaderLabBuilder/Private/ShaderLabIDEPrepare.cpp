@@ -19,8 +19,9 @@
 //                                          ShaderLab-controlled set). Substrate-only constructs are omitted at
 //                                          r.Substrate=0. Regenerated per engine version + project mode.
 
-#include "CoreMinimal.h"
+#include "ShaderLabIDEPrepare.h"
 
+#include "CoreMinimal.h"
 #include "Dom/JsonObject.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
@@ -31,7 +32,6 @@
 #include "Misc/App.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
-#include "ShaderLabIDEPrepare.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"

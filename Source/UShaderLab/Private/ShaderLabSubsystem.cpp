@@ -3,6 +3,7 @@
 #include "ShaderLabSubsystem.h"
 
 #include "Misc/CoreDelegates.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "ShaderLabDiscovery.h"
@@ -12,12 +13,20 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogShaderLabSubsystem, Log, All);
 
+// FCoreDelegates::OnPostEngineInit became the accessor GetOnPostEngineInit() in UE 5.8; 5.7 exposes the
+// delegate as a direct static member. Both resolve to the same FSimpleMulticastDelegate lvalue.
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+	#define SHADERLAB_ON_POST_ENGINE_INIT FCoreDelegates::OnPostEngineInit
+#else
+	#define SHADERLAB_ON_POST_ENGINE_INIT FCoreDelegates::GetOnPostEngineInit()
+#endif
+
 void UShaderLabSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 
 	// Defer the scan until the engine (and material/shader systems) are fully up.
-	PostEngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddWeakLambda(this, [this]()
+	PostEngineInitHandle = SHADERLAB_ON_POST_ENGINE_INIT.AddWeakLambda(this, [this]()
 	{
 		DiscoverAndRegisterAll();
 	});
@@ -27,7 +36,7 @@ void UShaderLabSubsystem::Deinitialize()
 {
 	if (PostEngineInitHandle.IsValid())
 	{
-		FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);
+		SHADERLAB_ON_POST_ENGINE_INIT.Remove(PostEngineInitHandle);
 		PostEngineInitHandle.Reset();
 	}
 	Super::Deinitialize();
