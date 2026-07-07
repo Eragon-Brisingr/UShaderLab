@@ -45,6 +45,8 @@ float2 UE_DecalDerivativeDDY() { return (float2)0; }
 float UE_DecalLifetimeOpacity() { return (float)0; }
 float UE_DeltaTime() { return (float)0; }
 float UE_DistanceCullFade() { return (float)0; }
+float3 UE_DistanceFieldGradient() { return (float3)0; }
+float UE_DistanceToNearestSurface() { return (float)0; }
 float UE_EyeAdaptation() { return (float)0; }
 float UE_IsFirstPerson() { return (float)0; }
 float UE_IsOrthographic() { return (float)0; }

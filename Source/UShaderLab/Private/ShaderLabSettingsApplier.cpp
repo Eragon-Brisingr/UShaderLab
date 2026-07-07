@@ -4,107 +4,123 @@
 
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/StringOutputDevice.h"
 #include "UObject/Class.h"
-#include "UObject/EnumProperty.h"
 #include "UObject/UnrealType.h"
 
 namespace ShaderLabSettings_Private
 {
-	// UMaterial properties a `.usl` Settings block may set by reflection. Names only — adding a
-	// setting is a one-line edit here. Every entry must be a non-editor-only property so the cooked
-	// runtime shell can apply the identical value.
-	const TSet<FName>& AllowedSettingNames()
+	// Resolve a (possibly dotted) key such as "DisplacementScaling.Magnitude" to the leaf property + the
+	// address of its value. OutTop is the top-level UMaterial property (used for the deny/editable checks).
+	// bOutNotFound = a segment does not exist (a typo at cook, or an editor-only member stripped from the
+	// cooked class at runtime) — distinguished from a structural error (dotting into a non-struct).
+	bool ResolveKeyPath(UMaterial& Material, const FString& Key,
+		FProperty*& OutTop, FProperty*& OutLeaf, void*& OutValuePtr, bool& bOutNotFound, FString& OutReason)
 	{
-		static const TSet<FName> Names = {
-			FName(TEXT("OpacityMaskClipValue")),
-			FName(TEXT("TranslucencyLightingMode")),
-			FName(TEXT("TranslucencyPass")),
-			FName(TEXT("bCastDynamicShadowAsMasked")),
-			FName(TEXT("bEnableResponsiveAA")),
-			FName(TEXT("bScreenSpaceReflections")),
-			FName(TEXT("bContactShadows")),
-			FName(TEXT("bIsThinSurface")),
-			FName(TEXT("DitheredLODTransition")),
-			FName(TEXT("RefractionMethod")),
-			FName(TEXT("NumCustomizedUVs")), // caps how many CustomizedUV<i> vertex outputs the material compiles
-		};
-		return Names;
-	}
+		bOutNotFound = false;
+		OutTop = OutLeaf = nullptr;
+		OutValuePtr = nullptr;
 
-	bool ParseBool(const FString& In, bool& Out)
-	{
-		const FString V = In.TrimStartAndEnd();
-		if (V == TEXT("true") || V == TEXT("1")) { Out = true; return true; }
-		if (V == TEXT("false") || V == TEXT("0")) { Out = false; return true; }
-		return false;
-	}
+		TArray<FString> Segments;
+		Key.ParseIntoArray(Segments, TEXT("."));
+		if (Segments.Num() == 0)
+		{
+			OutReason = TEXT("empty setting key");
+			return false;
+		}
 
-	// Coerce `Value` to `Prop`'s type and write it into `Material`. Returns false with a reason on
-	// type mismatch / unresolved enum token.
-	bool CoerceAndSet(UMaterial& Material, FProperty* Prop, const FString& Value, FString& OutReason)
-	{
+		FProperty* Prop = UMaterial::StaticClass()->FindPropertyByName(FName(*Segments[0]));
+		if (!Prop)
+		{
+			bOutNotFound = true;
+			return false;
+		}
+		OutTop = Prop;
 		void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(&Material);
 
-		if (FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
+		for (int32 i = 1; i < Segments.Num(); ++i)
 		{
-			bool bVal = false;
-			if (!ParseBool(Value, bVal))
+			FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+			if (!StructProp)
 			{
-				OutReason = TEXT("expected true/false");
+				OutReason = FString::Printf(TEXT("'%s' is not a struct; cannot access sub-field '%s'"), *Segments[i - 1], *Segments[i]);
 				return false;
 			}
-			BoolProp->SetPropertyValue_InContainer(&Material, bVal);
-			return true;
-		}
-		if (FFloatProperty* FloatProp = CastField<FFloatProperty>(Prop))
-		{
-			FloatProp->SetPropertyValue(ValuePtr, FCString::Atof(*Value));
-			return true;
-		}
-		if (FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Prop))
-		{
-			DoubleProp->SetPropertyValue(ValuePtr, FCString::Atod(*Value));
-			return true;
-		}
-		if (FIntProperty* IntProp = CastField<FIntProperty>(Prop))
-		{
-			IntProp->SetPropertyValue(ValuePtr, FCString::Atoi(*Value));
-			return true;
-		}
-		// TEnumAsByte<EFoo> reflects as FByteProperty with ->Enum set; resolve the bare token by name.
-		if (FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
-		{
-			if (UEnum* Enum = ByteProp->Enum)
+			FProperty* Sub = StructProp->Struct->FindPropertyByName(FName(*Segments[i]));
+			if (!Sub)
 			{
-				const int64 EnumVal = Enum->GetValueByNameString(Value);
-				if (EnumVal == INDEX_NONE)
-				{
-					OutReason = FString::Printf(TEXT("unknown enum value '%s' for %s"), *Value, *Enum->GetName());
-					return false;
-				}
-				ByteProp->SetPropertyValue(ValuePtr, static_cast<uint8>(EnumVal));
-				return true;
-			}
-			ByteProp->SetPropertyValue(ValuePtr, static_cast<uint8>(FCString::Atoi(*Value)));
-			return true;
-		}
-		// enum class reflects as FEnumProperty.
-		if (FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
-		{
-			UEnum* Enum = EnumProp->GetEnum();
-			const int64 EnumVal = Enum ? Enum->GetValueByNameString(Value) : INDEX_NONE;
-			if (EnumVal == INDEX_NONE)
-			{
-				OutReason = FString::Printf(TEXT("unknown enum value '%s'"), *Value);
+				bOutNotFound = true; // unknown sub-field (typo) or editor-only member stripped at runtime
 				return false;
 			}
-			EnumProp->GetUnderlyingProperty()->SetIntPropertyValue(ValuePtr, EnumVal);
-			return true;
+			ValuePtr = Sub->ContainerPtrToValuePtr<void>(ValuePtr);
+			Prop = Sub;
 		}
 
-		OutReason = FString::Printf(TEXT("unsupported property type '%s'"), *Prop->GetClass()->GetName());
-		return false;
+		OutLeaf = Prop;
+		OutValuePtr = ValuePtr;
+		return true;
 	}
+
+	// Accept only user-facing material configuration: the property must be editable in the material editor
+	// (CPF_Edit) and not read-only/deprecated. This is what "all the settings a UMaterial exposes" means,
+	// while filtering out transient/derived/internal members.
+	bool IsAcceptableTopProperty(const FProperty* Top, FString& OutReason)
+	{
+		if (!Top->HasAnyPropertyFlags(CPF_Edit))
+		{
+			OutReason = TEXT("not an editable material property");
+			return false;
+		}
+		if (Top->HasAnyPropertyFlags(CPF_EditConst | CPF_Deprecated))
+		{
+			OutReason = TEXT("read-only or deprecated property");
+			return false;
+		}
+		return true;
+	}
+
+	// Coerce `Value` into the leaf property via the engine's own text importer, which handles every leaf
+	// type uniformly (bool / numeric / enum-by-name / FName / FString / object reference by asset path /
+	// struct literal), matching the format UE uses in .ini and copy/paste. Arrays are rejected explicitly
+	// (SL_SETTINGS splits on commas, so a list value cannot be expressed).
+	bool CoerceLeaf(UMaterial& Material, FProperty* Leaf, void* ValuePtr, const FString& Value, FString& OutReason)
+	{
+		if (CastField<FArrayProperty>(Leaf))
+		{
+			OutReason = TEXT("array properties are not settable via SL_SETTINGS");
+			return false;
+		}
+
+		FStringOutputDevice ImportErrors;
+		const TCHAR* Consumed = Leaf->ImportText_Direct(*Value, ValuePtr, &Material, PPF_None, &ImportErrors);
+		if (Consumed == nullptr)
+		{
+			const FString Detail = ImportErrors.TrimStartAndEnd();
+			OutReason = Detail.IsEmpty()
+				? FString::Printf(TEXT("cannot parse '%s' as %s"), *Value, *Leaf->GetClass()->GetName())
+				: Detail;
+			return false;
+		}
+		return true;
+	}
+}
+
+const TCHAR* FShaderLabSettingsApplier::GetControlledSettingReason(const FString& TopName)
+{
+	// Properties ShaderLab controls itself, or that are not "material configuration" — NOT settable via
+	// SL_SETTINGS. (Domain/BlendMode/TwoSided are consumed as first-class keys and never reach here.)
+	// Everything else that is an editable UMaterial property is accepted by reflection, so the DSL tracks
+	// the engine's material settings automatically without a hand-maintained allowlist.
+	if (TopName == TEXT("MaterialDomain"))         { return TEXT("use the first-class `Domain` key"); }
+	if (TopName == TEXT("BlendMode"))              { return TEXT("use the first-class `BlendMode` key"); }
+	if (TopName == TEXT("TwoSided"))               { return TEXT("use the first-class `TwoSided` key"); }
+	if (TopName == TEXT("ShadingModel") ||
+		TopName == TEXT("ShadingModels"))          { return TEXT("the shading model is derived from the material's entry (SL_SURFACE / SL_UNLIT / SL_SLAB BSDF)"); }
+	if (TopName == TEXT("bUseMaterialAttributes")) { return TEXT("ShaderLab wires individual material pins, not a MaterialAttributes struct"); }
+	if (TopName == TEXT("bEnableNewHLSLGenerator") ||
+		TopName == TEXT("bEnableExecWire"))        { return TEXT("experimental translator toggle not supported by ShaderLab"); }
+	if (TopName.StartsWith(TEXT("bUsedWith")))     { return TEXT("material usage is per-instance; set it via CheckMaterialUsage on the instance, not on the base"); }
+	return nullptr; // not controlled — settable by reflection
 }
 
 bool FShaderLabSettingsApplier::ApplyReflectedSettings(
@@ -117,27 +133,61 @@ bool FShaderLabSettingsApplier::ApplyReflectedSettings(
 	bool bOk = true;
 	for (const TPair<FString, FString>& Pair : RawSettings)
 	{
-		const FName Key(*Pair.Key);
-		if (!AllowedSettingNames().Contains(Key))
+		const FString& Key = Pair.Key;
+		const FString& Value = Pair.Value;
+
+		// Top-level name (before any '.') for the deny check.
+		FString TopName = Key;
+		int32 DotIdx = INDEX_NONE;
+		if (Key.FindChar(TEXT('.'), DotIdx))
 		{
-			OutErrors.Add(FString::Printf(TEXT("Setting '%s' is not in the ShaderLab allowlist"), *Pair.Key));
+			TopName = Key.Left(DotIdx);
+		}
+
+		if (const TCHAR* DenyReason = FShaderLabSettingsApplier::GetControlledSettingReason(TopName))
+		{
+			OutErrors.Add(FString::Printf(TEXT("Setting '%s' is controlled by ShaderLab and cannot be set here: %s"), *Key, DenyReason));
 			bOk = false;
 			continue;
 		}
-		FProperty* Prop = UMaterial::StaticClass()->FindPropertyByName(Key);
-		if (!Prop)
-		{
-			OutErrors.Add(FString::Printf(TEXT("UMaterial has no property '%s'"), *Pair.Key));
-			bOk = false;
-			continue;
-		}
+
+		FProperty* Top = nullptr;
+		FProperty* Leaf = nullptr;
+		void* ValuePtr = nullptr;
+		bool bNotFound = false;
 		FString Reason;
-		if (!CoerceAndSet(Material, Prop, Pair.Value, Reason))
+		if (!ResolveKeyPath(Material, Key, Top, Leaf, ValuePtr, bNotFound, Reason))
 		{
-			OutErrors.Add(FString::Printf(TEXT("Setting '%s': %s"), *Pair.Key, *Reason));
+			if (bNotFound)
+			{
+#if WITH_EDITOR
+				// At cook / in the editor the full property set is present, so an unknown key is an authoring
+				// error (typo, or a setting that does not exist on this engine version).
+				OutErrors.Add(FString::Printf(TEXT("UMaterial has no setting '%s'"), *Key));
+				bOk = false;
+#endif
+				// Cooked runtime: an editor-only property is stripped from the class, so "not found" is expected —
+				// its value was already baked into the instance's shader map at cook. Skip silently. (Genuine
+				// typos were already rejected at cook, above.)
+				continue;
+			}
+			OutErrors.Add(FString::Printf(TEXT("Setting '%s': %s"), *Key, *Reason));
+			bOk = false;
+			continue;
+		}
+
+		if (!IsAcceptableTopProperty(Top, Reason))
+		{
+			OutErrors.Add(FString::Printf(TEXT("Setting '%s': %s"), *Key, *Reason));
+			bOk = false;
+			continue;
+		}
+
+		if (!CoerceLeaf(Material, Leaf, ValuePtr, Value, Reason))
+		{
+			OutErrors.Add(FString::Printf(TEXT("Setting '%s': %s"), *Key, *Reason));
 			bOk = false;
 		}
 	}
 	return bOk;
 }
-

@@ -679,8 +679,9 @@ namespace
 			}
 			else
 			{
-				// Long-tail setting: stored verbatim. Allowlist + type validation happens in
-				// FShaderLabSettingsApplier at build time (the parser is Engine-reflection-free).
+				// Long-tail setting: stored verbatim (dotted struct keys like `Struct.Field` included).
+				// Reflection resolution + type validation happens in FShaderLabSettingsApplier at build
+				// time (the parser is Engine-reflection-free).
 				Model.RawSettings.Emplace(Key, Value);
 			}
 		}

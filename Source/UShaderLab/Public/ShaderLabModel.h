@@ -361,8 +361,9 @@ struct USHADERLAB_API FShaderLabModel
 	/**
 	 * Long-tail material settings applied via reflection onto UMaterial by name (the typed
 	 * Domain/BlendMode/TwoSided above stay first-class because the graph builder branches on them).
-	 * Stored as raw key/value strings to keep this model Core-only; the allowlist check and value
-	 * coercion happen in FShaderLabSettingsApplier at build/runtime, where errors are surfaced.
+	 * Stored as raw key/value strings to keep this model Core-only; reflection resolution (any editable
+	 * UMaterial property, incl. dotted `Struct.Field` keys) and value coercion happen in
+	 * FShaderLabSettingsApplier at build/runtime, where errors are surfaced.
 	 */
 	TArray<TPair<FString, FString>> RawSettings;
 
